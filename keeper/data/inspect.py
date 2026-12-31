@@ -1,11 +1,10 @@
 """Inspect individual LIBERO HDF5 demonstrations and optionally replay them in MuJoCo.
 
 Completely independent of offline token caching: works immediately on any
-downloaded LIBERO ``.hdf5`` file using only base CPU dependencies (h5py,
-numpy, pillow). Passing ``--mujoco`` lazily imports the optional ``[sim]``
-extra (``libero`` + ``robosuite`` + ``mujoco<3.4``) to replay the saved
-initial state and action sequence live in MuJoCo (either onscreen with
-``--viewer`` or headless into side-by-side comparison grids/GIFs).
+downloaded LIBERO ``.hdf5`` file without initializing MuJoCo or OpenGL.
+Passing ``--mujoco`` lazily imports ``libero`` and ``robosuite`` to replay
+the saved initial state and action sequence live in MuJoCo (either onscreen
+with ``--viewer`` or headless into side-by-side comparison grids/GIFs).
 
 Examples::
 
@@ -13,7 +12,7 @@ Examples::
     uv run python -m keeper.data.inspect --file /mnt/ssd/libero/libero_spatial/pick_up_..._demo.hdf5 \\
         --demo 0 --save-grid preview.png --save-gif preview.gif
 
-    # Replay the exact same demo live in MuJoCo (requires `uv sync --extra sim`):
+    # Replay the exact same demo live in MuJoCo:
     uv run python -m keeper.data.inspect --file /mnt/ssd/libero/libero_spatial/pick_up_..._demo.hdf5 \\
         --demo 0 --mujoco --viewer
 """
@@ -173,10 +172,10 @@ def replay_demo_in_mujoco(
     viewer: bool = False,
     render_size: int = 128,
 ) -> ReplayResult:
-    """Replay ``demo`` from its saved initial MuJoCo state and actions (requires optional ``[sim]`` extra).
+    """Replay ``demo`` from its saved initial MuJoCo state and actions.
 
-    Lazy-imports ``libero`` and ``robosuite`` only when called, so base CPU
-    installs never require MuJoCo or OpenGL.
+    Lazy-imports ``libero`` and ``robosuite`` only when called, so inspecting
+    HDF5 files without ``--mujoco`` never initializes MuJoCo or OpenGL.
     """
     if demo.states is None or demo.states.shape[0] == 0:
         raise ValueError(f"demo {demo.demo!r} has no saved MuJoCo 'states' array to initialize replay")
@@ -185,7 +184,7 @@ def replay_demo_in_mujoco(
         from libero.libero.envs import ControlEnv, OffScreenRenderEnv
     except ImportError as e:
         raise RuntimeError(
-            "MuJoCo replay requires the optional simulator extra; install it with `uv sync --extra sim`"
+            "MuJoCo replay requires `hf-libero`, `robosuite`, and `mujoco`; run `uv sync` to install them"
         ) from e
 
     bench_dict = benchmark.get_benchmark_dict()
@@ -269,7 +268,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--save-grid", default=None, help="Optional path to save an upright contact-sheet PNG.")
     parser.add_argument("--save-gif", default=None, help="Optional path to save an upright animated GIF.")
     parser.add_argument("--gif-stride", type=int, default=2, help="Frame stride for --save-gif (default 2 = 10 fps preview).")
-    parser.add_argument("--mujoco", action="store_true", help="Replay the demo in MuJoCo (requires `uv sync --extra sim`).")
+    parser.add_argument("--mujoco", action="store_true", help="Replay the demo in MuJoCo from its saved initial state and actions.")
     parser.add_argument("--viewer", action="store_true", help="Open an interactive onscreen MuJoCo window (implies --mujoco).")
     args = parser.parse_args(argv)
 

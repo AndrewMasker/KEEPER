@@ -33,7 +33,7 @@ Downloading, inspecting, caching, and dataset loading are intentionally decouple
      -> streams raw LIBERO HDF5s from HuggingFace with HTTP Range resume
      -> writes <root>/<suite>/<task>_demo.hdf5 atomically via .part -> rename
 
-2. Inspect & optional MuJoCo replay (standalone; base CPU deps, or [sim] for --mujoco):
+2. Inspect & optional MuJoCo replay (standalone; lazy-imports MuJoCo only on --mujoco):
    uv run python -m keeper.data.inspect --root <root> --suite ... --demo 0
      -> reads HDF5 metadata, actions, all proprio fields, and no-op stats
      -> applies orient_libero_frame (pure vertical flip -> upright, un-mirrored)
@@ -118,7 +118,7 @@ All schema modules are verified `torch`-free in automated subprocess tests so Hy
 - [`keeper/data/libero.py`](../keeper/data/libero.py): `orient_libero_frame` (pure vertical flip, upright and un-mirrored), `parse_task_prompt`, `detect_noop_steps`, `discover_task_files` (POSIX relative paths), `extract_proprio_parts` (fails loudly on missing fields), and `read_demo`.
 - [`keeper/data/stats.py`](../keeper/data/stats.py): `LiberoStats`, `RunningChannelStats` (float64 Chan parallel accumulator), and `compute_action_proprio_stats`, serializing to portable UTF-8 JSON with zero host paths.
 - [`keeper/data/datasets.py`](../keeper/data/datasets.py): worker-safe `LiberoWindowDataset` (lazy per-worker `h5py` handles cleared in `__getstate__`), supporting raw RGB or cached tokens, `cache_stride = 1` or `> 1`, on-the-fly `filter_noops`, and suite-level or per-task splits.
-- [`keeper/data/inspect.py`](../keeper/data/inspect.py): standalone HDF5 inspection CLI (metadata, no-op audit, upright contact sheets & GIFs) plus optional `--mujoco` / `--viewer` replay lazily importing `[sim]`.
+- [`keeper/data/inspect.py`](../keeper/data/inspect.py): standalone HDF5 inspection CLI (metadata, no-op audit, upright contact sheets & GIFs) plus optional `--mujoco` / `--viewer` replay (lazy-importing `libero`/`robosuite` only when requested).
 - [`keeper/data/cache.py`](../keeper/data/cache.py): standalone resumable per-task `float16` SmolVLM token cache + `stats.json` builder.
 
 ---
@@ -141,7 +141,7 @@ Nothing written to disk by `keeper.download`, `keeper.data.cache`, or `LiberoSta
 
 ## 7. Offline CPU testing (`tests/`)
 
-All tests run on CPU with zero network downloads and zero simulator installs (`uv run pytest`). [`tests/conftest.py`](../tests/conftest.py) provides reusable offline fixtures:
+All tests run on CPU with zero network downloads and without launching MuJoCo or OpenGL (`uv run pytest`). [`tests/conftest.py`](../tests/conftest.py) provides reusable offline fixtures:
 
 - `FakeSmolVLMBackbone` and `FakeSmolVLMTokenizer`: mirror HuggingFace `Idefics3ForConditionalGeneration` internals (vision conv, pixel-shuffle connector, causal LLM with `output_hidden_states` and non-unit final `RMSNorm`, greedy `generate`) at tiny dimensions.
 - `make_fake_libero` / `fake_libero`: write realistic multi-suite LIBERO HDF5 files with orientation corner markers, binary grippers, intentional no-op transitions, and all four proprioception fields.

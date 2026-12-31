@@ -7,7 +7,8 @@ name = "keeper"
 version = "0.0.1"
 description = "Knowledge Estimation and Evaluation for Policy-guided Efficient Rollouts"
 readme = "README.md"
-requires-python = ">=3.10"
+# mujoco < 3.4 (pinned for LIBERO initial-state compatibility) ships prebuilt wheels up to Python 3.13.
+requires-python = ">=3.10,<3.14"
 dependencies = [
     "torch>=2.2",
     "numpy>=1.24",
@@ -17,14 +18,9 @@ dependencies = [
     "transformers>=4.49",
     "matplotlib>=3.8",
     "tensorboard>=2.16",
-]
-
-# Optional LIBERO simulator stack (`uv sync --extra sim`), kept out of base deps
-# so CPU CI installs cleanly without simulator build friction.
-# Pin mujoco < 3.4 to avoid a known LIBERO initial-state regression.
-[project.optional-dependencies]
-sim = [
-    "libero>=0.1.1",
+    # LIBERO simulator stack: hf-libero>=0.1.6 drops robomimic/egl-probe (no CMake build),
+    # and mujoco<3.4 avoids a known LIBERO initial-state regression.
+    "hf-libero>=0.1.6",
     "mujoco<3.4",
     "robosuite>=1.4,<1.5",
 ]
