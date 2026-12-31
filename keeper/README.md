@@ -6,6 +6,7 @@ Main Python package for **KEEPER** (*Knowledge Estimation and Evaluation for Pol
 
 | File | What it does |
 | --- | --- |
+| [download.py](download.py) | Resumable CLI downloader (`python -m keeper.download`) for standard LIBERO HDF5 suites from HuggingFace |
 | [perf.py](perf.py) | Resolves and applies `cfg.perf` runtime controls (precision, TF32/bf16 autocast, `torch.compile`, fused AdamW) |
 | [progress.py](progress.py) | Console status lines (`Progress` with warmup-aware EMA ETA) and timed `stage()` blocks without extra GPU syncs |
 | [registry.py](registry.py) | Dynamic component loader: `build_model` imports `keeper/models/<name>/` and calls `build(cfg)`, and `get_suite` imports `keeper/suites/<name>.py` and returns `run` |
@@ -17,5 +18,6 @@ Main Python package for **KEEPER** (*Knowledge Estimation and Evaluation for Pol
 | Folder | What it holds |
 | --- | --- |
 | [config/](config/README.md) | `torch`-free Hydra dataclass schemas and `register_schemas()` |
+| [data/](data/README.md) | LIBERO HDF5 reader, normalization stats, window datasets, demo inspection/MuJoCo replay, and offline SmolVLM token caching |
 | [encoders/](encoders/README.md) | Frozen pretrained multimodal encoders (`SmolVLM` wrapper around `SmolVLM-256M-Instruct`) |
 | [models/](models/README.md) | Shared neural building blocks and model implementations |

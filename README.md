@@ -33,11 +33,13 @@ This repository is being built milestone by milestone; only implemented modules 
 
 ```text
 keeper/
+  download.py         resumable HuggingFace LIBERO HDF5 downloader (python -m keeper.download)
   perf.py             device-resolved precision, torch.compile, and fused AdamW controls
   progress.py         console status lines and timed stages without extra GPU syncs
   registry.py         dynamic model/suite loader (config name == module name)
   runs.py             run folders: config.yaml, metrics.jsonl, atomic weights_only=True checkpoints
   config/             torch-free Hydra dataclass schemas and register_schemas()
+  data/               LIBERO HDF5 reader, normalization stats, window datasets, inspect/MuJoCo replay, SmolVLM cache
   encoders/           frozen SmolVLM-256M wrapper (vision tokens, truncated LLM states, VQA probe)
   models/
     blocks/           shared pre-norm Transformer, idempotent K norms, and token embeddings
