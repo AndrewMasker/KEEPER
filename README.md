@@ -2,8 +2,11 @@
 
 **KEEPER** (*Knowledge Estimation and Evaluation for Policy-guided Efficient Rollouts*) is a fast, language-conditioned robotic manipulation controller built on a task-agnostic predict–correct latent belief world model.
 
-- Architecture: [docs/keeper_architecture.md](docs/keeper_architecture.md)
-- Training & evaluation: [docs/keeper_training.md](docs/keeper_training.md)
+- Codebase architecture: [docs/general_architecture.md](docs/general_architecture.md)
+- CLI guide: [docs/cli_guide.md](docs/cli_guide.md)
+- Configs: [docs/configs.md](docs/configs.md)
+- Performance: [docs/performance.md](docs/performance.md)
+- Method design: [docs/keeper_architecture.md](docs/keeper_architecture.md) & [docs/keeper_training.md](docs/keeper_training.md)
 - Code & docs style: [docs/style.md](docs/style.md)
 
 ## Overview
