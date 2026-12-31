@@ -60,10 +60,13 @@ def test_config_schema_module_stays_torch_free():
 
 def test_perf_schemas_validate_values_and_reject_unknown_keys():
     """PerfSettings / TrainPerfSettings validate allowed values and fail loudly on unknown keys via OmegaConf."""
+    from keeper.encoders.config import SmolVLMConfig
+
     register_schemas()
     cs = ConfigStore.instance()
     assert cs.load("perf_schema.yaml").node == OmegaConf.structured(PerfSettings)
     assert cs.load("train_perf_schema.yaml").node == OmegaConf.structured(TrainPerfSettings)
+    assert cs.load("smolvlm_schema.yaml").node == OmegaConf.structured(SmolVLMConfig)
 
     cfg = OmegaConf.structured(TrainPerfSettings)
     assert cfg.precision == "auto" and cfg.fused_optimizer == "auto"

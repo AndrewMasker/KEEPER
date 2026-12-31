@@ -61,3 +61,5 @@ def register_schemas() -> None:
     cs = ConfigStore.instance()                                  # Hydra's global registry of in-code configs
     cs.store(name="perf_schema", node=PerfSettings)              # shared perf settings block
     cs.store(name="train_perf_schema", node=TrainPerfSettings)   # training perf settings block
+    from keeper.encoders.config import SmolVLMConfig             # torch-free
+    cs.store(name="smolvlm_schema", node=SmolVLMConfig)          # frozen SmolVLM-256M encoder settings block
