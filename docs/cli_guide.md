@@ -13,13 +13,10 @@ All commands run from the repository root through `uv run`. Every setting and it
 ## 1. Environment setup, tests, and external SSD paths
 
 ```bash
-# Base install (CPU/GPU PyTorch, transformers, h5py, hydra, pytest, ruff — no simulator builds):
+# Install everything (PyTorch, transformers, h5py, hydra, hf-libero + robosuite + mujoco < 3.4, pytest, ruff):
 uv sync
 
-# Optional: add LIBERO + robosuite + MuJoCo (< 3.4) for live --mujoco replay and future sim eval:
-uv sync --extra sim
-
-# Lint and run the offline CPU test suite (zero network downloads):
+# Lint and run the offline CPU test suite (zero network downloads, no OpenGL/MuJoCo launch):
 uv run ruff check .
 uv run pytest
 ```
@@ -103,7 +100,7 @@ What it prints and checks:
 
 ### Live MuJoCo replay (`--mujoco`, `--viewer`)
 
-Requires the optional simulator extra (`uv sync --extra sim`):
+Works out of the box after `uv sync` (`hf-libero` fetches LIBERO's 3D scene meshes/textures from HuggingFace Hub into its local cache on first sim launch):
 
 ```bash
 # Headless replay in MuJoCo: prints success + max ee_pos drift and renders HDF5 vs. sim comparison rows:

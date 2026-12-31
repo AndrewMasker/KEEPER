@@ -17,14 +17,9 @@ dependencies = [
     "transformers>=4.49",
     "matplotlib>=3.8",
     "tensorboard>=2.16",
-]
-
-# Optional LIBERO simulator stack (`uv sync --extra sim`), kept out of base deps
-# so CPU CI installs cleanly without simulator build friction.
-# Pin mujoco < 3.4 to avoid a known LIBERO initial-state regression.
-[project.optional-dependencies]
-sim = [
-    "libero>=0.1.1",
+    # LIBERO simulator stack: hf-libero>=0.1.6 drops robomimic/egl-probe (no CMake build),
+    # and mujoco<3.4 avoids a known LIBERO initial-state regression.
+    "hf-libero>=0.1.6",
     "mujoco<3.4",
     "robosuite>=1.4,<1.5",
 ]

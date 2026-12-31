@@ -276,7 +276,7 @@ def test_download_libero_supports_dry_run_skip_and_http_range_resume(tmp_path):
 
 
 def test_inspect_cli_prints_summary_saves_preview_media_and_reports_missing_sim(fake_libero, tmp_path, capsys, monkeypatch):
-    """keeper.data.inspect prints demo stats, writes upright PNG/GIF previews, and gives a clear error without [sim]."""
+    """keeper.data.inspect prints demo stats, writes upright PNG/GIF previews, and gives a clear error if libero is missing."""
     grid_path = tmp_path / "grid.png"
     gif_path = tmp_path / "anim.gif"
     inspect_cli_main([
@@ -299,7 +299,7 @@ def test_inspect_cli_prints_summary_saves_preview_media_and_reports_missing_sim(
     demo = read_demo(task.path, "demo_0")
     monkeypatch.setitem(sys.modules, "libero", None)
     monkeypatch.setitem(sys.modules, "libero.libero", None)
-    with pytest.raises(RuntimeError, match="uv sync --extra sim"):
+    with pytest.raises(RuntimeError, match="uv sync"):
         replay_demo_in_mujoco(demo)
 
 

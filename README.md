@@ -24,11 +24,7 @@ KEEPER separates modeling the physical world from solving a task into four modul
 uv sync && uv run ruff check . && uv run pytest
 ```
 
-For LIBERO simulator dependencies (MuJoCo `< 3.4` + `robosuite` + `libero`), install the optional `sim` extra:
-
-```bash
-uv sync --extra sim
-```
+A single `uv sync` installs everything—including PyTorch, SmolVLM (`transformers`), HDF5 tools, and the LIBERO simulator stack (`hf-libero`, `robosuite`, `mujoco < 3.4`) with no CMake or C++ build step.
 
 ## Code layout
 
