@@ -6,8 +6,9 @@ Offline CPU test suite (`uv run pytest`) requiring zero network downloads.
 
 | File | What it holds |
 | --- | --- |
-| [conftest.py](conftest.py) | Shared offline CPU fixtures (`FakeSmolVLMBackbone`, `FakeSmolVLMTokenizer`, `fake_smolvlm_parts`) |
+| [conftest.py](conftest.py) | Shared offline CPU fixtures (`FakeSmolVLMBackbone`, `FakeSmolVLMTokenizer`, `fake_smolvlm_parts`, `make_fake_libero`, `fake_libero`) |
 | [test_blocks.py](test_blocks.py) | Unit tests for `keeper.models.blocks`: idempotent `K_norm` layers and norm-invariant scale helpers, `MultiHeadAttention` (SDPA vs. explicit attention, QK-Norm), `Transformer`, `mark_cudagraph_step`, `make_2d_sincos`, and token embeddings |
 | [test_foundation.py](test_foundation.py) | Unit tests for core infrastructure: `torch`-free Hydra schemas (`keeper.config.schema`), `keeper.perf`, `keeper.progress`, `keeper.registry`, and `keeper.runs` (`weights_only=True` checkpoints, `trainable_state_dict()`, `load_run`) |
+| [test_libero_data.py](test_libero_data.py) | Offline CPU unit tests for the LIBERO data pipeline: `torch`-free `LiberoDataConfig`, upright un-mirrored `orient_libero_frame`, no-op detection, `LiberoStats` unit round-trips, resumable HTTP Range `keeper.download`, `keeper.data.inspect`, offline `keeper.data.cache`, and `LiberoWindowDataset` |
 | [test_smolvlm.py](test_smolvlm.py) | Offline CPU unit tests for `keeper.encoders.smolvlm`: pure-PyTorch image preprocessing, freezing/eval lock, physical layer truncation without final RMSNorm, `encode_images` / `encode_text` / `encode_multimodal` / `generate_from_tokens`, stage pruning, and CLI smoke test |
 | [`__init__.py`](__init__.py) | Package marker |

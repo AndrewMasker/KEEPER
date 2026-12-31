@@ -271,3 +271,92 @@ def fake_smolvlm_parts():
     """Return a deterministic ``(FakeSmolVLMBackbone, FakeSmolVLMTokenizer)`` pair for offline tests."""
     torch.manual_seed(0)
     return FakeSmolVLMBackbone(), FakeSmolVLMTokenizer()
+
+
+def make_fake_libero(
+    root,
+    *,
+    suites: dict[str, list[str]] | None = None,
+    demos_per_task: int = 3,
+    n_steps: int = 24,
+    img_size: int = 32,
+    noop_steps: tuple[int, ...] = (0, 5, 6),
+):
+    """Write a tiny LIBERO-layout HDF5 dataset on disk for offline CPU tests.
+
+    Frames encode a clear orientation marker in raw OpenGL (upside-down) layout:
+    the **bottom-left** pixel block in raw HDF5 is bright red ``(255, 0, 0)``,
+    so after a pure vertical flip (``orient_libero_frame``) it moves to the
+    **top-left** (upright and un-mirrored).
+    """
+    import json
+    from pathlib import Path
+    import h5py
+    import numpy as np
+
+    root_path = Path(root)
+    if suites is None:
+        suites = {
+            "libero_spatial": [
+                "KITCHEN_SCENE1_pick_up_the_black_bowl_demo.hdf5",
+                "KITCHEN_SCENE2_put_the_bowl_on_the_plate_demo.hdf5",
+            ],
+            "libero_10": [
+                "KITCHEN_SCENE3_turn_on_the_stove_and_put_the_moka_pot_on_it_demo.hdf5",
+            ],
+        }
+
+    rng = np.random.default_rng(0)
+    for suite, filenames in suites.items():
+        suite_dir = root_path / suite
+        suite_dir.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            path = suite_dir / fname
+            stem = fname.removesuffix("_demo.hdf5")
+            instr = stem.split("_SCENE", 1)[-1].split("_", 1)[-1].replace("_", " ")
+            with h5py.File(path, "w") as f:
+                data_grp = f.create_group("data")
+                data_grp.attrs["problem_info"] = json.dumps({"language_instruction": instr})
+                for d_idx in range(demos_per_task):
+                    dgrp = data_grp.create_group(f"demo_{d_idx}")
+                    # Actions: smooth random deltas in [-0.8, 0.8] + binary gripper in {-1.0, +1.0}.
+                    actions = rng.uniform(-0.8, 0.8, size=(n_steps, 7)).astype(np.float32)
+                    actions[:, 6] = np.where(np.arange(n_steps) < n_steps // 2, -1.0, 1.0)
+                    for t_noop in noop_steps:
+                        if 0 <= t_noop < n_steps:
+                            actions[t_noop, :6] = 0.0
+                            if t_noop > 0:
+                                actions[t_noop, 6] = actions[t_noop - 1, 6]
+
+                    dgrp.create_dataset("actions", data=actions)
+                    dones = np.zeros((n_steps,), dtype=np.int64)
+                    dones[-1] = 1
+                    dgrp.create_dataset("dones", data=dones)
+                    rewards = np.zeros((n_steps,), dtype=np.float32)
+                    rewards[-1] = 1.0
+                    dgrp.create_dataset("rewards", data=rewards)
+                    dgrp.create_dataset("states", data=rng.normal(size=(n_steps, 20)).astype(np.float64))
+
+                    obs = dgrp.create_group("obs")
+                    obs.create_dataset("ee_pos", data=rng.normal(scale=0.2, size=(n_steps, 3)).astype(np.float32))
+                    obs.create_dataset("ee_ori", data=rng.normal(scale=0.5, size=(n_steps, 3)).astype(np.float32))
+                    obs.create_dataset("gripper_states", data=rng.uniform(0.0, 0.04, size=(n_steps, 2)).astype(np.float32))
+                    obs.create_dataset("joint_states", data=rng.normal(scale=1.0, size=(n_steps, 7)).astype(np.float32))
+
+                    for cam_key, base_val in (("agentview_rgb", 40), ("eye_in_hand_rgb", 90)):
+                        frames = np.full((n_steps, img_size, img_size, 3), base_val, dtype=np.uint8)
+                        # Vary intensity slightly with time step so distinct frames have distinct tokens.
+                        frames[:, :, :, 2] = (base_val + np.arange(n_steps)[:, None, None] * 5) % 256
+                        # Bottom-left marker in raw OpenGL layout -> moves to top-left after pure vertical flip.
+                        frames[:, -6:, :6, :] = np.array([255, 0, 0], dtype=np.uint8)
+                        # Bottom-right marker -> moves to top-right (proves no horizontal mirror!).
+                        frames[:, -6:, -6:, :] = np.array([0, 255, 0], dtype=np.uint8)
+                        obs.create_dataset(cam_key, data=frames)
+    return root_path
+
+
+@pytest.fixture
+def fake_libero(tmp_path):
+    """Create a tiny multi-suite LIBERO HDF5 directory under ``tmp_path`` for offline tests."""
+    return make_fake_libero(tmp_path / "libero")
+
