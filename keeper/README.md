@@ -17,4 +17,5 @@ Main Python package for **KEEPER** (*Knowledge Estimation and Evaluation for Pol
 | Folder | What it holds |
 | --- | --- |
 | [config/](config/README.md) | `torch`-free Hydra dataclass schemas and `register_schemas()` |
+| [encoders/](encoders/README.md) | Frozen pretrained multimodal encoders (`SmolVLM` wrapper around `SmolVLM-256M-Instruct`) |
 | [models/](models/README.md) | Shared neural building blocks and model implementations |

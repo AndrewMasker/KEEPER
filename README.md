@@ -38,6 +38,7 @@ keeper/
   registry.py         dynamic model/suite loader (config name == module name)
   runs.py             run folders: config.yaml, metrics.jsonl, atomic weights_only=True checkpoints
   config/             torch-free Hydra dataclass schemas and register_schemas()
+  encoders/           frozen SmolVLM-256M wrapper (vision tokens, truncated LLM states, VQA probe)
   models/
     blocks/           shared pre-norm Transformer, idempotent K norms, and token embeddings
 docs/                 architecture, training/evaluation design docs, and style guide
