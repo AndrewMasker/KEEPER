@@ -7,6 +7,7 @@ Project: **KEEPER** (*Knowledge Estimation and Evaluation for Policy-guided Effi
 
 ## Reference (read when relevant)
 - Code and docs style (naming, docstrings, comments, types, errors, tests, Markdown, commits): `docs/style.md`. Read it before writing or editing code or docs.
+- Codebase and CLI guides: `docs/general_architecture.md`, `docs/cli_guide.md`, `docs/configs.md`, `docs/performance.md`
 - Docs index: `docs/README.md`
 - Code layout: `README.md`
 
@@ -20,6 +21,7 @@ These exist because earlier sessions broke them; follow them even when a task se
 - **No config key without code that reads it.** Add a key in the same change as the code that uses it, and remove keys when their code goes. Unknown keys must fail loudly (schemas, `from_config`, env factories), never be filtered out silently.
 - **No placeholder files.** Do not create empty modules, empty tests or configs for code that does not exist yet. Plans and designs go in `docs/`; a file is created when its code is written.
 - **Design lives in the docs, the code describes itself.** `docs/keeper_architecture.md` and `docs/keeper_training.md` hold KEEPER's design numbers until code exists; then each number moves to that code's config and the docs point to it. Comments and docstrings describe the code as it is, not code that is planned.
+- **Keep docs up to date.** Any substantive change that adds or modifies modules, configs, CLIs, interfaces, data formats, or behavior must update the relevant guides (`docs/general_architecture.md`, `docs/cli_guide.md`, `docs/configs.md`, `docs/performance.md`, `docs/README.md`, and `README.md`) in the same style (`docs/style.md`): explain how the pieces fit together, point to config dataclasses instead of duplicating defaults, and add or update CLI recipes when flags or workflows change. Minor refactors, typos, or internal tweaks that do not change how things function do not need doc updates.
 - **Ask on open design questions.** When implementation hits an open question or `Decide` item in `docs/` (or an unexpected blocker), ask Andrew instead of silently picking an answer.
 - **The defaults must run.** Once `keeper.train` and `keeper.eval` exist, `uv run python -m keeper.train` and `uv run python -m keeper.eval` with no arguments must run the default experiment end to end. Do not make anything the default until it runs.
 - **Comments teach.** Andrew reads this code to learn it: keep the existing style of docstrings and trailing comments that explain shapes, units and why, not just what (`docs/style.md` describes it). Align trailing comments into one column per function/block, and do not run `ruff format` or rewrap comment lines (`pyproject.toml` ignores `E501`/`E702` for this reason).
