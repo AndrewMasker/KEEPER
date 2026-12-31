@@ -15,6 +15,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import types
 
 import h5py
 import numpy as np
@@ -34,7 +35,7 @@ from keeper.data.config import (
     resolve_data_path,
 )
 from keeper.data.datasets import LiberoWindowDataset, cache_file_for_task
-from keeper.data.inspect import main as inspect_cli_main, replay_demo_in_mujoco
+from keeper.data.inspect import _ensure_libero_config, main as inspect_cli_main, replay_demo_in_mujoco
 from keeper.data.libero import (
     detect_noop_steps,
     discover_task_files,
@@ -44,7 +45,7 @@ from keeper.data.libero import (
     read_demo,
 )
 from keeper.data.stats import LiberoStats, RunningChannelStats, compute_action_proprio_stats
-from keeper.download import download_libero, expand_suite_names
+from keeper.download import download_file, download_libero, expand_suite_names
 from keeper.encoders import SmolVLM, SmolVLMConfig
 from tests.conftest import FakeSmolVLMBackbone, make_fake_libero
 
@@ -202,8 +203,8 @@ def test_running_channel_stats_and_libero_stats_unit_roundtrips(fake_libero, tmp
 # ----------------------------------------------------------- download CLI
 
 
-def test_download_libero_supports_dry_run_skip_and_http_range_resume(tmp_path):
-    """keeper.download lists HF files, resumes partial .part downloads via HTTP 206, and skips completed files."""
+def test_download_libero_supports_dry_run_skip_and_http_range_resume(tmp_path, capsys):
+    """keeper.download lists HF files, streams byte progress, resumes partial .part via HTTP 206, and skips completed files."""
     payload = b"HDF5-FAKE-CONTENT-" * 200                           # 3600 bytes
     rel = "libero_spatial/task_a_demo.hdf5"
     tree_entries = [{"type": "file", "path": rel, "size": len(payload)}]
@@ -251,16 +252,27 @@ def test_download_libero_supports_dry_run_skip_and_http_range_resume(tmp_path):
         download_libero(["libero_spatial"], out_dir, base_url=base, dry_run=True)
         dest = out_dir / "libero_spatial" / "task_a_demo.hdf5"
         assert not dest.exists()
+        capsys.readouterr()
 
-        # 2. Seed a partial .part file -> downloader resumes with Range: bytes=1000-.
+        # 2. Seed a partial .part file -> downloader resumes with Range: bytes=1000- and streams byte progress.
         part = dest.with_name(dest.name + ".part")
         part.parent.mkdir(parents=True, exist_ok=True)
         part.write_bytes(payload[:1000])
         paths = download_libero(["libero_spatial"], out_dir, base_url=base)
+        out = capsys.readouterr().out
         assert paths == [dest] and dest.read_bytes() == payload and not part.exists()
         assert any(hdr == "bytes=1000-" for _, hdr in requests_seen)
+        assert "[download] listing" in out
+        assert f"1000/{len(payload)} B" in out and f"{len(payload)}/{len(payload)} B" in out
 
-        # 3. Re-running skips the already-complete file without issuing another file GET.
+        # 3. Direct download_file on_progress callback receives start and completion byte counts.
+        ticks: list[tuple[int, int]] = []
+        direct_dest = tmp_path / "direct.hdf5"
+        assert download_file(f"{base}/datasets/r/resolve/main/{rel}", direct_dest,
+                             expected_size=len(payload), on_progress=lambda w, t: ticks.append((w, t))) == "downloaded"
+        assert ticks[0] == (0, len(payload)) and ticks[-1] == (len(payload), len(payload))
+
+        # 4. Re-running skips the already-complete file without issuing another file GET.
         requests_seen.clear()
         download_libero(["libero_spatial"], out_dir, base_url=base)
         assert not any("/resolve/main/" in p for p, _ in requests_seen)
@@ -276,7 +288,7 @@ def test_download_libero_supports_dry_run_skip_and_http_range_resume(tmp_path):
 
 
 def test_inspect_cli_prints_summary_saves_preview_media_and_reports_missing_sim(fake_libero, tmp_path, capsys, monkeypatch):
-    """keeper.data.inspect prints demo stats, writes upright PNG/GIF previews, and gives a clear error if libero is missing."""
+    """keeper.data.inspect prints demo stats, writes upright PNG/GIF previews, initializes LIBERO config cleanly, and checks imports."""
     grid_path = tmp_path / "grid.png"
     gif_path = tmp_path / "anim.gif"
     inspect_cli_main([
@@ -294,12 +306,31 @@ def test_inspect_cli_prints_summary_saves_preview_media_and_reports_missing_sim(
     assert grid_path.is_file() and Image.open(grid_path).size[0] > 0
     assert gif_path.is_file()
 
-    # If `libero` is unavailable, replay_demo_in_mujoco raises a helpful RuntimeError.
+    # _ensure_libero_config writes default config.yaml without importing libero/robosuite/mujoco.
+    cfg_dir = tmp_path / "libero_cfg"
+    monkeypatch.setenv("LIBERO_CONFIG_PATH", str(cfg_dir))
+    _ensure_libero_config()
+    assert "libero" not in sys.modules
+    cfg_text = (cfg_dir / "config.yaml").read_text(encoding="utf-8")
+    for key in ("benchmark_root:", "bddl_files:", "init_states:", "datasets:", "assets:"):
+        assert key in cfg_text
+
+    # If `libero` is unavailable (ModuleNotFoundError), replay_demo_in_mujoco raises a helpful RuntimeError.
     task = discover_task_files(fake_libero, ["libero_spatial"])[0]
     demo = read_demo(task.path, "demo_0")
     monkeypatch.setitem(sys.modules, "libero", None)
     monkeypatch.setitem(sys.modules, "libero.libero", None)
     with pytest.raises(RuntimeError, match="uv sync"):
+        replay_demo_in_mujoco(demo)
+
+    # A broken symbol import inside an installed package must surface as ImportError, not a fake "run uv sync".
+    fake_pkg = types.ModuleType("libero")
+    fake_sub = types.ModuleType("libero.libero")
+    fake_envs = types.ModuleType("libero.libero.envs")             # missing OffScreenRenderEnv
+    monkeypatch.setitem(sys.modules, "libero", fake_pkg)
+    monkeypatch.setitem(sys.modules, "libero.libero", fake_sub)
+    monkeypatch.setitem(sys.modules, "libero.libero.envs", fake_envs)
+    with pytest.raises(ImportError):
         replay_demo_in_mujoco(demo)
 
 

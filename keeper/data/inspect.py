@@ -22,6 +22,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
+import importlib.util
+import os
 from pathlib import Path
 
 import h5py
@@ -164,6 +166,28 @@ def save_side_by_side_gif(
     return dest
 
 
+def _ensure_libero_config() -> None:
+    """Write LIBERO's default ``config.yaml`` if missing so importing ``libero`` never prompts interactively."""
+    config_dir = Path(os.environ.get("LIBERO_CONFIG_PATH", "~/.libero")).expanduser()
+    config_file = config_dir / "config.yaml"
+    if config_file.is_file():
+        return
+    spec = importlib.util.find_spec("libero")                     # inspect package location without importing libero
+    if spec is None or not spec.submodule_search_locations:
+        return                                                    # let the subsequent import raise ModuleNotFoundError
+    root = Path(next(iter(spec.submodule_search_locations))).resolve() / "libero"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    # Match libero.libero.get_default_path_dict(); KEEPER reads datasets via --root / KEEPER_DATA_ROOT, not this file.
+    lines = [
+        f"benchmark_root: {root}",
+        f"bddl_files: {root / 'bddl_files'}",
+        f"init_states: {root / 'init_files'}",
+        f"datasets: {root.parent / 'datasets'}",
+        f"assets: {root / 'assets'}",
+    ]
+    config_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def replay_demo_in_mujoco(
     demo: DemoData,
     *,
@@ -180,9 +204,11 @@ def replay_demo_in_mujoco(
     if demo.states is None or demo.states.shape[0] == 0:
         raise ValueError(f"demo {demo.demo!r} has no saved MuJoCo 'states' array to initialize replay")
     try:
+        _ensure_libero_config()
         from libero.libero import benchmark, get_libero_path
-        from libero.libero.envs import ControlEnv, OffScreenRenderEnv
-    except ImportError as e:
+        from libero.libero.envs import OffScreenRenderEnv
+        from libero.libero.envs.env_wrapper import ControlEnv
+    except ModuleNotFoundError as e:
         raise RuntimeError(
             "MuJoCo replay requires `hf-libero`, `robosuite`, and `mujoco`; run `uv sync` to install them"
         ) from e
@@ -213,6 +239,7 @@ def replay_demo_in_mujoco(
     if viewer:
         env_kwargs["has_renderer"] = True
         env_kwargs["has_offscreen_renderer"] = True
+        env_kwargs["render_camera"] = "agentview"
     env = env_cls(**env_kwargs)
 
     try:

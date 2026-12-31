@@ -24,7 +24,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -39,7 +39,7 @@ from keeper.data.config import (
     TARGET_SUITES,
     resolve_data_path,
 )
-from keeper.progress import Progress, log
+from keeper.progress import Progress, log, stage
 
 DEFAULT_HF_REPO = "yifengzhu-hf/LIBERO-datasets"                 # official LIBERO author's HuggingFace HDF5 mirror
 DEFAULT_HF_BASE = "https://huggingface.co"                       # overridden by tests with a local HTTP server
@@ -114,17 +114,38 @@ def list_remote_hdf5s(
     return files
 
 
+def _fmt_bytes_pair(written: int, total: int) -> str:
+    """Format ``(written, total)`` bytes cleanly as MB for real HDF5s or B for tiny test files."""
+    if max(written, total) >= 1_000_000:
+        return f"{written / 1e6:.1f}/{total / 1e6:.1f} MB" if total > 0 else f"{written / 1e6:.1f} MB"
+    return f"{written}/{total} B" if total > 0 else f"{written} B"
+
+
+def _remaining_file_bytes(dest: Path, expected_size: int) -> tuple[int, int]:
+    """Return ``(existing_part_bytes, remaining_bytes)`` for ``dest`` before starting a download."""
+    if dest.is_file() and (expected_size <= 0 or dest.stat().st_size == expected_size):
+        return 0, 0
+    part = dest.with_name(dest.name + ".part")
+    existing = part.stat().st_size if part.is_file() else 0
+    if expected_size > 0 and existing > expected_size:
+        existing = 0                                              # stale oversized .part will be restarted
+    return existing, max(expected_size - existing, 0)
+
+
 def download_file(
     url: str,
     dest: Path,
     *,
     expected_size: int = 0,
     timeout: float = 60.0,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> str:
     """Download ``url`` into ``dest`` with HTTP Range resume and atomic rename.
 
     Returns ``"skipped"`` if ``dest`` already exists with ``expected_size``
     bytes, or ``"downloaded"`` after writing and atomically renaming ``.part``.
+    When ``on_progress`` is supplied, calls ``on_progress(written_bytes, total_bytes)``
+    at transfer start and after every streamed chunk.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file() and (expected_size <= 0 or dest.stat().st_size == expected_size):
@@ -142,6 +163,8 @@ def download_file(
     except HTTPError as e:
         if e.code == 416 and existing > 0 and expected_size > 0 and existing == expected_size:
             part.replace(dest)                                    # .part was already complete
+            if on_progress is not None:
+                on_progress(existing, expected_size)
             return "downloaded"
         raise
 
@@ -150,6 +173,13 @@ def download_file(
         # Only append if the server honored the Range request with 206 Partial Content.
         mode = "ab" if (existing > 0 and status == 206) else "wb"
         written = existing if mode == "ab" else 0
+        total = expected_size
+        if total <= 0:
+            cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+            if cl and cl.isdigit():
+                total = int(cl) + (existing if mode == "ab" else 0)
+        if on_progress is not None:
+            on_progress(written, total)                           # show initial status before first chunk arrives
         with open(part, mode) as out:
             while True:
                 chunk = resp.read(CHUNK_BYTES)
@@ -157,6 +187,8 @@ def download_file(
                     break
                 out.write(chunk)
                 written += len(chunk)
+                if on_progress is not None:
+                    on_progress(written, total)
 
     if expected_size > 0 and written != expected_size:
         raise RuntimeError(f"incomplete download for {dest.name}: got {written:,} bytes, expected {expected_size:,}")
@@ -176,7 +208,8 @@ def download_libero(
     """Download the requested LIBERO HDF5 suites into ``out_dir`` (resumable, skips complete files)."""
     resolved_suites = expand_suite_names(suites)
     root = Path(out_dir)
-    remote = list_remote_hdf5s(resolved_suites, repo_id=repo_id, base_url=base_url, max_tasks=max_tasks)
+    with stage(f"[download] listing {resolved_suites} from {repo_id}"):
+        remote = list_remote_hdf5s(resolved_suites, repo_id=repo_id, base_url=base_url, max_tasks=max_tasks)
     total_gb = sum(f.size for f in remote) / 1e9
     log(f"[download] {len(remote)} HDF5 files across {resolved_suites} ({total_gb:.2f} GB total) -> {root}")
 
@@ -187,20 +220,37 @@ def download_libero(
             log(f"  [{status:7s}] {item.rel_path} ({item.size / 1e6:6.1f} MB)")
         return [root / Path(*item.rel_path.split("/")) for item in remote]
 
+    # Size the Progress bar to remaining bytes only so skipped/resumed bytes never fake MB/s.
+    file_plan = [(item, root / Path(*item.rel_path.split("/"))) for item in remote]
+    remaining_bytes = sum(_remaining_file_bytes(dest, item.size)[1] for item, dest in file_plan)
+    scale, unit = (1_000_000, "MB") if remaining_bytes >= 1_000_000 else (1, "B")
+    total_units = max(int(round(remaining_bytes / scale)), 1)
+    bar = Progress("[download]", total=total_units, unit=unit)
+
     base = base_url.rstrip("/")
-    bar = Progress("[download]", total=max(len(remote), 1), unit="file")
     paths: list[Path] = []
     downloaded, skipped = 0, 0
-    for idx, item in enumerate(remote, start=1):
-        dest = root / Path(*item.rel_path.split("/"))             # OS-native path from POSIX rel_path
+    completed_new_bytes = 0
+    for idx, (item, dest) in enumerate(file_plan, start=1):
+        started_at: list[int | None] = [None]
         url = f"{base}/datasets/{repo_id}/resolve/main/{quote(item.rel_path)}"
-        result = download_file(url, dest, expected_size=item.size)
+
+        def _on_progress(written: int, total: int, _idx: int = idx, _item: RemoteHDF5 = item,
+                         _dest: Path = dest, _started: list[int | None] = started_at,
+                         _base_bytes: int = completed_new_bytes) -> None:
+            if _started[0] is None:
+                _started[0] = written
+            file_new = max(written - _started[0], 0)
+            done_units = min(int((_base_bytes + file_new) // scale), bar.total)
+            bar.update(done_units, f"{_idx}/{len(remote)} {_item.suite}/{_dest.name} ({_fmt_bytes_pair(written, total)})")
+
+        result = download_file(url, dest, expected_size=item.size, on_progress=_on_progress)
         if result == "downloaded":
             downloaded += 1
+            completed_new_bytes += max(dest.stat().st_size - (started_at[0] or 0), 0)
         else:
             skipped += 1
         paths.append(dest)
-        bar.update(idx, f"{idx}/{len(remote)} {item.suite}/{dest.name} ({result})")
     bar.finish(f"{downloaded} downloaded, {skipped} skipped")
     return paths
 
