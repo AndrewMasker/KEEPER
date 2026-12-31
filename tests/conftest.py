@@ -184,16 +184,28 @@ class _FakeTextModel(nn.Module):
         inputs_embeds: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         use_cache: bool = False,
+        output_hidden_states: bool = False,
         return_dict: bool = True,
     ) -> SimpleNamespace:
-        """Run ``layers[:config.num_hidden_layers]`` followed by ``self.norm``."""
+        """Run ``layers[:config.num_hidden_layers]`` followed by ``self.norm``.
+
+        When ``output_hidden_states=True``, returns a tuple matching HF
+        ``LlamaModel``: index 0 is ``inputs_embeds``, indices ``1..N-1`` are
+        raw post-layer outputs, and index ``N`` is the post-``self.norm`` output.
+        """
         if attention_mask is None:
             attention_mask = torch.ones(inputs_embeds.shape[:2], dtype=torch.long, device=inputs_embeds.device)
         x = inputs_embeds
-        for layer in self.layers[: self.config.num_hidden_layers]:
+        all_states = (x,) if output_hidden_states else None
+        active = self.layers[: self.config.num_hidden_layers]
+        for idx, layer in enumerate(active):
             x = layer(x, attention_mask)
+            if output_hidden_states and idx < len(active) - 1:          # intermediate layers are pre-final-norm
+                all_states = (*all_states, x)
         x = self.norm(x)
-        return SimpleNamespace(last_hidden_state=x)
+        if output_hidden_states:                                        # final entry matches last_hidden_state (post-norm)
+            all_states = (*all_states, x)
+        return SimpleNamespace(last_hidden_state=x, hidden_states=all_states)
 
 
 class FakeSmolVLMBackbone(nn.Module):

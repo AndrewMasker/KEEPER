@@ -1,7 +1,8 @@
-"""Frozen SmolVLM-256M wrapper: visual token extraction, truncated LLM features, and VQA decode probe.
+"""Frozen SmolVLM-256M wrapper: visual token extraction, multi-layer LLM features, and VQA decode probe.
 
 See docs/keeper_architecture.md (Section 3.2 & 3.7) and docs/keeper_training.md
-(Section 3 exit gate #3).
+(Section 3 exit gate #3). Settings and defaults live once in ``SmolVLMConfig``
+(keeper/encoders/config.py).
 
 How SmolVLM-256M is laid out inside HuggingFace ``transformers``
 ---------------------------------------------------------------
@@ -33,15 +34,25 @@ projector scale**. Stage-1 world models standardize them for MSE training and
 must un-standardize ``D_vis(K)`` back to raw projector scale before calling
 this module.
 
-Layer truncation and final RMSNorm
-----------------------------------
-SmolLM2-135M is a 30-layer pre-norm Llama Transformer ending with a final
-learned ``text_model.norm`` trained for layer 30 -> ``lm_head``. When
-``n_text_layers < 30`` (default ``15``, 50% depth), this wrapper physically
-drops ``layers[n_text_layers:]`` and replaces ``text_model.norm`` with
-``nn.Identity()`` so ``text_model(...)`` returns the exact raw layer-``L_cut``
-residual stream (matching ``output_hidden_states=True -> hidden_states[L_cut]``)
-while cutting LLM memory and compute in half.
+Layer taps, physical truncation, and full-depth probes
+------------------------------------------------------
+``SmolVLMConfig.text_layers`` selects one or more 1-indexed SmolLM2 layers
+(default ``[15]``, 50% depth), and ``encode_text`` / ``encode_multimodal``
+always return ``(B, len(text_layers), L, hidden_dim)`` alongside a ``(B, L)``
+boolean mask.
+
+``SmolVLMConfig.load_lm_head`` is completely orthogonal to ``text_layers`` and
+affects only the in-memory instance (never the HuggingFace cache or trained
+checkpoints, which exclude all frozen SmolVLM weights):
+
+- ``load_lm_head=False`` (default for training/planning): physically drops
+  ``layers[max(text_layers):]`` and ``lm_head`` to save VRAM and compute, and
+  replaces layer-30's final ``text_model.norm`` with ``nn.Identity()`` when
+  ``max(text_layers) < 30`` so layer-``k`` outputs match raw ``hidden_states[k]``.
+- ``load_lm_head=True`` (VQA decode probes, smoke test CLI): retains all 30
+  layers + final ``RMSNorm`` + ``lm_head`` so ``generate_from_tokens`` runs at
+  full depth, while ``encode_text`` / ``encode_multimodal`` still return the
+  exact same bit-for-bit tensors at ``text_layers``.
 
 Quick smoke test from the command line::
 
@@ -51,14 +62,16 @@ Quick smoke test from the command line::
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 from torch import nn
 
-SMOLVLM_MODEL_ID = "HuggingFaceTB/SmolVLM-256M-Instruct"  # default v1 VLM/LLM backbone (docs/keeper_architecture.md)
+from .config import SmolVLMConfig
+
 BOS_TOKEN = "<|im_start|>"                                # SmolVLM chat start token (also tokenizer.bos_token)
 FAKE_IMAGE_TOKEN = "<fake_token_around_image>"            # boundary marker around each image block
 GLOBAL_IMAGE_TAG = "<global-img>"                         # single-tile image tag (do_image_splitting=False)
@@ -107,7 +120,7 @@ def preprocess_smolvlm_images(images: torch.Tensor, image_size: int = 512) -> to
 
 
 class SmolVLM(nn.Module):
-    """Frozen SmolVLM-256M wrapper exposing visual tokens, truncated LLM states, and VQA generation.
+    """Frozen SmolVLM-256M wrapper exposing visual tokens, multi-layer LLM states, and VQA generation.
 
     On first use with ``backbone=None``, downloads and caches weights and
     tokenizer from HuggingFace under ``~/.cache/huggingface/hub/`` so later
@@ -118,88 +131,75 @@ class SmolVLM(nn.Module):
     in eval mode even when a parent model calls ``.train()``.
 
     Args:
-        model_id: HuggingFace model repo ID (default ``HuggingFaceTB/SmolVLM-256M-Instruct``).
-        n_text_layers: number of SmolLM2 transformer layers to keep (``15`` =
-            50% depth, skipping layer-30's final RMSNorm; ``None`` = all layers
-            with the final RMSNorm intact). Ignored when ``load_text=False``.
-        load_vision: keep ``vision_model`` and ``connector`` for ``encode_images``.
-        load_text: keep ``text_model`` for ``encode_text`` and ``encode_multimodal``.
-        load_lm_head: keep the full LM head and generation wrapper for
-            ``generate_from_tokens`` (requires ``load_text=True`` and
-            ``n_text_layers=None``).
+        cfg: ``SmolVLMConfig`` instance (defaults to ``SmolVLMConfig()``).
         backbone: optional pre-built HF-compatible model (for offline tests).
         tokenizer: optional pre-built tokenizer or processor with ``.tokenizer``
-            attribute (required when ``backbone`` is passed and ``load_text=True``).
+            attribute (required when ``backbone`` is passed and ``cfg.load_text``).
     """
 
     def __init__(
         self,
-        model_id: str = SMOLVLM_MODEL_ID,
+        cfg: SmolVLMConfig | None = None,
         *,
-        n_text_layers: int | None = 15,
-        load_vision: bool = True,
-        load_text: bool = True,
-        load_lm_head: bool = False,
         backbone: nn.Module | None = None,
         tokenizer: Any | None = None,
     ):
-        """Load (or take) SmolVLM, prune unused submodules/layers, and freeze every parameter."""
+        """Load (or take) SmolVLM from ``cfg``, prune unused submodules/layers, and freeze every parameter."""
         super().__init__()
-        if not load_vision and not load_text:
-            raise ValueError("at least one of load_vision or load_text must be True")
-        if load_lm_head and not load_text:
-            raise ValueError("load_lm_head=True requires load_text=True")
-        if n_text_layers is not None and n_text_layers < 1:
-            raise ValueError(f"n_text_layers must be >= 1 or None; got {n_text_layers}")
-        if load_lm_head and n_text_layers is not None:
-            raise ValueError("load_lm_head=True requires all text layers (n_text_layers=None)")
+        self.cfg = SmolVLMConfig() if cfg is None else cfg
+        self.model_id = self.cfg.model_id                               # remembered for reference / logging
 
-        self.model_id = model_id                                        # remembered for reference / logging
         if backbone is None:                                            # default path: HF cache (downloads on first use)
             from transformers import AutoModelForImageTextToText, AutoTokenizer  # lazy: avoid import cost until needed
 
-            backbone = AutoModelForImageTextToText.from_pretrained(model_id)
-            if load_text and tokenizer is None:
-                tokenizer = AutoTokenizer.from_pretrained(model_id)
+            backbone = AutoModelForImageTextToText.from_pretrained(self.cfg.model_id)
+            if self.cfg.load_text and tokenizer is None:
+                tokenizer = AutoTokenizer.from_pretrained(self.cfg.model_id)
 
         # Accept either a raw tokenizer or a HuggingFace Processor carrying `.tokenizer`.
         self.tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
-        if load_text and self.tokenizer is None:
+        if self.cfg.load_text and self.tokenizer is None:
             raise ValueError("tokenizer must be provided when backbone is injected and load_text=True")
 
         # Read architectural sizes from the model config (512, 16, 4 -> 64 tokens of width 576 on SmolVLM-256M).
-        cfg = backbone.config
-        vision_cfg = cfg.vision_config
-        text_cfg = cfg.text_config
+        model_cfg = backbone.config
+        vision_cfg = model_cfg.vision_config
+        text_cfg = model_cfg.text_config
         self.image_size = int(vision_cfg.image_size)                    # 512 px
         self.patch_size = int(vision_cfg.patch_size)                    # 16 px -> 32 x 32 patches
-        self.scale_factor = int(cfg.scale_factor)                       # 4x4 pixel shuffle -> 8 x 8 = 64 tokens
+        self.scale_factor = int(model_cfg.scale_factor)                 # 4x4 pixel shuffle -> 8 x 8 = 64 tokens
         patches_per_side = self.image_size // self.patch_size
         self.n_image_tokens = (patches_per_side // self.scale_factor) ** 2
         self.hidden_dim = int(text_cfg.hidden_size)                     # 576 for SmolVLM-256M
-        self.image_token_id = int(cfg.image_token_id)                   # 49190 for SmolVLM-256M
+        self.image_token_id = int(model_cfg.image_token_id)             # 49190 for SmolVLM-256M
         self.full_text_layers = int(text_cfg.num_hidden_layers)         # 30 for SmolLM2-135M
 
         inner = backbone.model                                          # Idefics3Model / SmolVLMModel
-        self.vision_model: nn.Module | None = inner.vision_model if load_vision else None
-        self.connector: nn.Module | None = inner.connector if load_vision else None
+        self.vision_model: nn.Module | None = inner.vision_model if self.cfg.load_vision else None
+        self.connector: nn.Module | None = inner.connector if self.cfg.load_vision else None
 
-        if load_text:
-            if n_text_layers is not None and n_text_layers > self.full_text_layers:
-                raise ValueError(f"n_text_layers ({n_text_layers}) exceeds backbone depth ({self.full_text_layers})")
-            self.n_text_layers = self.full_text_layers if n_text_layers is None else int(n_text_layers)
+        if self.cfg.load_text:
+            self.text_layers: tuple[int, ...] = tuple(self.cfg.text_layers)
+            max_tap = self.text_layers[-1]                              # text_layers is strictly increasing
+            if max_tap > self.full_text_layers:
+                raise ValueError(f"smolvlm.text_layers max ({max_tap}) exceeds backbone depth ({self.full_text_layers})")
             text_model = inner.text_model
-            if self.n_text_layers < self.full_text_layers:              # physical truncation: free upper layers + skip layer-30 RMSNorm
-                text_model.layers = nn.ModuleList(list(text_model.layers)[: self.n_text_layers])
-                text_model.config.num_hidden_layers = self.n_text_layers
-                text_model.norm = nn.Identity()                         # exact raw hidden_states[L_cut], no layer-30 norm mismatch
+            if self.cfg.load_lm_head:                                   # full depth kept for untouched generation
+                self.active_text_layers = self.full_text_layers
+            else:                                                       # physical truncation in memory only (HF cache untouched)
+                self.active_text_layers = max_tap
+                if max_tap < self.full_text_layers:
+                    text_model.layers = nn.ModuleList(list(text_model.layers)[:max_tap])
+                    text_model.config.num_hidden_layers = max_tap
+                    text_model.norm = nn.Identity()                     # raw hidden_states[max_tap], no layer-30 RMSNorm mismatch
             self.text_model: nn.Module | None = text_model
         else:
-            self.n_text_layers = 0
+            self.text_layers = ()
+            self.active_text_layers = 0
             self.text_model = None
 
-        if load_lm_head:                                                # keep outer CausalLM wrapper for .generate()
-            if not load_vision:                                         # free unused vision weights inside inner model
+        if self.cfg.load_lm_head:                                       # keep outer CausalLM wrapper for .generate()
+            if not self.cfg.load_vision:                                # free unused vision weights inside inner model
                 inner.vision_model = None
                 inner.connector = None
             self.lm_model: nn.Module | None = backbone
@@ -210,6 +210,26 @@ class SmolVLM(nn.Module):
         for p in self.parameters():
             p.requires_grad_(False)
         super().train(False)
+
+    @classmethod
+    def from_config(
+        cls,
+        cfg: SmolVLMConfig | Mapping[str, Any],
+        *,
+        backbone: nn.Module | None = None,
+        tokenizer: Any | None = None,
+    ) -> "SmolVLM":
+        """Build ``SmolVLM`` from a ``SmolVLMConfig`` or mapping, failing loudly on unknown keys or bad types."""
+        if isinstance(cfg, SmolVLMConfig):
+            return cls(cfg, backbone=backbone, tokenizer=tokenizer)
+        # Merge onto the dataclass schema: unknown keys raise ConfigKeyError, bad types ValidationError.
+        resolved = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(SmolVLMConfig), dict(cfg)))
+        return cls(resolved, backbone=backbone, tokenizer=tokenizer)
+
+    @property
+    def n_taps(self) -> int:
+        """Number of LLM layers returned along axis 1 by ``encode_text`` and ``encode_multimodal``."""
+        return len(self.text_layers)
 
     def train(self, mode: bool = True) -> "SmolVLM":
         """Ignore ``mode``: SmolVLM stays in eval mode even when a parent model trains."""
@@ -262,19 +282,32 @@ class SmolVLM(nn.Module):
 
     def _run_text_model(self, inputs_embeds: torch.Tensor,
                         attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the (possibly truncated) LLM on ``inputs_embeds`` and return ``(hidden_states, bool_mask)``.
+        """Run the LLM on ``inputs_embeds`` and return ``((B, n_taps, L, hidden_dim), bool_mask)``.
 
         Shared by ``encode_text`` and ``encode_multimodal`` so both paths run
-        the exact same truncated transformer forward pass.
+        the exact same layer extraction logic.
         """
         assert self.text_model is not None
-        out = self.text_model(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            use_cache=False,
-            return_dict=True,
-        )
-        return out.last_hidden_state, attention_mask.to(dtype=torch.bool)
+        # Fast path: single tap right at the active model output needs no intermediate hidden-state capture.
+        if len(self.text_layers) == 1 and self.text_layers[0] == self.active_text_layers:
+            out = self.text_model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                use_cache=False,
+                return_dict=True,
+            )
+            states = out.last_hidden_state.unsqueeze(1)                 # (B, 1, L, hidden_dim)
+        else:
+            out = self.text_model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                use_cache=False,
+                output_hidden_states=True,
+                return_dict=True,
+            )
+            # hidden_states[0] is embed_tokens; hidden_states[k] is the output after layer k (1-indexed).
+            states = torch.stack([out.hidden_states[k] for k in self.text_layers], dim=1)  # (B, n_taps, L, hidden_dim)
+        return states, attention_mask.to(dtype=torch.bool)
 
     def _format_multimodal_prompt(self, text: str, n_cam: int) -> str:
         """Build SmolVLM's native visual-first chat template for ``n_cam`` single-tile cameras + ``text``."""
@@ -362,13 +395,13 @@ class SmolVLM(nn.Module):
 
     @torch.no_grad()
     def encode_text(self, texts: str | Sequence[str]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode goal strings into cached layer-``n_text_layers`` text features ``G_llm``.
+        """Encode goal strings into cached text features ``G_llm`` at ``cfg.text_layers``.
 
         Args:
             texts: one goal string or a batch of ``B`` goal strings.
 
         Returns:
-            ``(G_llm: (B, L_g, hidden_dim), attention_mask: (B, L_g) bool)``
+            ``(G_llm: (B, n_taps, L_g, hidden_dim), attention_mask: (B, L_g) bool)``
             where ``True`` marks real tokens and ``False`` marks right-padding.
         """
         if self.text_model is None:
@@ -381,7 +414,7 @@ class SmolVLM(nn.Module):
     @torch.no_grad()
     def encode_multimodal(self, vlm_tokens: torch.Tensor,
                           texts: str | Sequence[str]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run SmolVLM on ``[vlm_tokens, texts]`` and return layer-``n_text_layers`` states ``H_vlm``.
+        """Run SmolVLM on ``[vlm_tokens, texts]`` and return ``H_vlm`` at ``cfg.text_layers``.
 
         Args:
             vlm_tokens: ``(B, 64, 576)`` or ``(B, n_cam, 64, 576)`` visual
@@ -390,7 +423,7 @@ class SmolVLM(nn.Module):
             texts: one prompt string (broadcast across ``B``) or ``B`` strings.
 
         Returns:
-            ``(H_vlm: (B, L_seq, hidden_dim), attention_mask: (B, L_seq) bool)``.
+            ``(H_vlm: (B, n_taps, L_seq, hidden_dim), attention_mask: (B, L_seq) bool)``.
         """
         inputs_embeds, attention_mask = self._build_multimodal_inputs(vlm_tokens, texts, padding_side="right")
         return self._run_text_model(inputs_embeds, attention_mask)
@@ -406,8 +439,8 @@ class SmolVLM(nn.Module):
     ) -> list[str]:
         """Generate text replies directly from ``vlm_tokens`` and ``texts`` (Stage-1 VQA decode probe).
 
-        Requires ``load_lm_head=True`` and ``n_text_layers=None`` (all 30 layers
-        plus final RMSNorm and LM head).
+        Requires ``cfg.load_lm_head=True`` (which keeps all LLM layers + final
+        RMSNorm + LM head loaded without affecting ``text_layers`` taps).
 
         Args:
             vlm_tokens: ``(B, 64, 576)`` or ``(B, n_cam, 64, 576)`` visual
@@ -420,7 +453,7 @@ class SmolVLM(nn.Module):
             List of ``B`` decoded assistant reply strings.
         """
         if self.lm_model is None:
-            raise RuntimeError("lm_model is not loaded; construct SmolVLM with n_text_layers=None, load_lm_head=True")
+            raise RuntimeError("lm_model is not loaded; construct SmolVLM with load_lm_head=True")
         inputs_embeds, attention_mask = self._build_multimodal_inputs(vlm_tokens, texts, padding_side="left")
 
         eos_ids = []                                                    # stop on <end_of_utterance> and tokenizer.eos_token_id
@@ -457,38 +490,41 @@ def _load_image_tensor(path: str) -> torch.Tensor:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Smoke-test SmolVLM on one or more local images and a text prompt."""
+    defaults = SmolVLMConfig()                                          # read single-source defaults from SmolVLMConfig
     parser = argparse.ArgumentParser(description="Smoke-test keeper.encoders.smolvlm on image(s) + text.")
     parser.add_argument("--image", action="append", required=True, help="Path to an RGB image (pass multiple times for multi-view).")
     parser.add_argument("--prompt", required=True, help="Question or task instruction.")
-    parser.add_argument("--model-id", default=SMOLVLM_MODEL_ID, help="HuggingFace model ID.")
-    parser.add_argument("--n-text-layers", type=int, default=None, help="Optional truncation depth (omit for full model + generation).")
+    parser.add_argument("--model-id", default=defaults.model_id, help="HuggingFace model ID.")
+    parser.add_argument("--text-layers", nargs="+", type=int, default=list(defaults.text_layers),
+                        help="1-indexed LLM layer(s) to tap (e.g. --text-layers 15 or --text-layers 8 15).")
+    parser.add_argument("--no-generate", action="store_true", help="Skip lm_head/generation and physically truncate to max(text_layers).")
     parser.add_argument("--max-new-tokens", type=int, default=64, help="Max reply tokens when generating.")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"), help="Target device.")
     args = parser.parse_args(argv)
 
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
-    can_generate = args.n_text_layers is None                           # generation requires all layers + lm_head
-
-    print(f"[smolvlm] loading {args.model_id} on {device} (n_text_layers={args.n_text_layers}, generate={can_generate})")
-    vlm = SmolVLM(
+    cfg = SmolVLMConfig(
         model_id=args.model_id,
-        n_text_layers=args.n_text_layers,
+        text_layers=args.text_layers,
         load_vision=True,
         load_text=True,
-        load_lm_head=can_generate,
-    ).to(device)
+        load_lm_head=not args.no_generate,
+    )
 
-    # Stack one or more images into (1, n_cam, 3, H, W) uint8 (resizing to matching H, W if needed).
+    print(f"[smolvlm] loading {cfg.model_id} on {device} (text_layers={cfg.text_layers}, load_lm_head={cfg.load_lm_head})")
+    vlm = SmolVLM.from_config(cfg).to(device)
+
+    # Encode each image individually so input files with different resolutions still work cleanly.
     imgs = [_load_image_tensor(p) for p in args.image]
     tokens = torch.stack([vlm.encode_images(img.unsqueeze(0)).squeeze(0) for img in imgs], dim=0).unsqueeze(0)  # (1, n_cam, 64, 576)
-    g_llm, g_mask = vlm.encode_text(args.prompt)                        # (1, L_g, 576)
-    h_vlm, h_mask = vlm.encode_multimodal(tokens, args.prompt)          # (1, L_seq, 576)
+    g_llm, g_mask = vlm.encode_text(args.prompt)                        # (1, n_taps, L_g, 576)
+    h_vlm, h_mask = vlm.encode_multimodal(tokens, args.prompt)          # (1, n_taps, L_seq, 576)
 
     print(f"[smolvlm] encode_images     : shape={tuple(tokens.shape)}, mean={tokens.float().mean().item():.4f}, std={tokens.float().std().item():.4f}")
-    print(f"[smolvlm] encode_text       : shape={tuple(g_llm.shape)}, valid_tokens={int(g_mask.sum().item())}, layers={vlm.n_text_layers}/{vlm.full_text_layers}")
-    print(f"[smolvlm] encode_multimodal : shape={tuple(h_vlm.shape)}, valid_tokens={int(h_mask.sum().item())}, layers={vlm.n_text_layers}/{vlm.full_text_layers}")
+    print(f"[smolvlm] encode_text       : shape={tuple(g_llm.shape)}, valid_tokens={int(g_mask.sum().item())}, taps={list(vlm.text_layers)} (active={vlm.active_text_layers}/{vlm.full_text_layers})")
+    print(f"[smolvlm] encode_multimodal : shape={tuple(h_vlm.shape)}, valid_tokens={int(h_mask.sum().item())}, taps={list(vlm.text_layers)} (active={vlm.active_text_layers}/{vlm.full_text_layers})")
 
-    if can_generate:
+    if cfg.load_lm_head:
         reply = vlm.generate_from_tokens(tokens, args.prompt, max_new_tokens=args.max_new_tokens)[0]
         print(f"[smolvlm] reply             : {reply}")
 
