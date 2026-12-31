@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keeper"
+version = "0.0.1"
+description = "Knowledge Estimation and Evaluation for Policy-guided Efficient Rollouts"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "numpy>=1.24",
+    "hydra-core>=1.3",
+    "omegaconf>=2.3",
+    "h5py>=3.10",
+    "transformers>=4.49",
+    "matplotlib>=3.8",
+    "tensorboard>=2.16",
+]
+
+# Optional LIBERO simulator stack (`uv sync --extra sim`), kept out of base deps
+# so CPU CI installs cleanly without simulator build friction.
+# Pin mujoco < 3.4 to avoid a known LIBERO initial-state regression.
+[project.optional-dependencies]
+sim = [
+    "libero>=0.1.1",
+    "mujoco<3.4",
+    "robosuite>=1.4,<1.5",
+]
+
+# `uv sync` installs these too; `pip install -e . --group dev` with pip >= 25.1.
+[dependency-groups]
+dev = ["pytest>=7", "ruff>=0.8"]
+
+[tool.setuptools.packages.find]
+include = ["keeper*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff.lint]
+# Catch real bugs (pyflakes F, bugbear B) and basic style issues (pycodestyle E/W),
+# while skipping E501/E702 so long column-aligned teaching comments stay intact.
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "E702"]
