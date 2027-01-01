@@ -1,9 +1,15 @@
-"""Dataset-agnostic episode inspector with optional plugin simulator replay.
+"""Dataset-agnostic episode inspector with multi-camera looping playback and optional simulator replay.
 
 Works immediately on any dataset plugin under ``keeper/data/sources/<name>/``
 without requiring a token cache or initializing any simulator/OpenGL backend.
-Passing ``--replay`` (or ``--mujoco`` / ``--viewer``) lazily loads the source's
-optional ``keeper/data/sources/<dataset>/replay.py`` module.
+
+- Passing ``--viewer`` opens an interactive multi-camera OpenCV playback window
+  that loops continuously at the source's ``control_hz`` until closed (or
+  ``q`` / ``Esc`` is pressed; ``Space`` toggles pause).
+- Passing ``--replay`` / ``--mujoco`` lazily loads the source's optional
+  ``keeper/data/sources/<dataset>/replay.py`` module. Combined with
+  ``--viewer``, frames stream live during the first simulator pass (recorded
+  cameras on top, simulator cameras on the bottom) and then loop smoothly.
 
 Examples::
 
@@ -11,13 +17,11 @@ Examples::
     uv run python -m keeper.data.inspect --root /mnt/ssd/libero --suite libero_spatial \\
         --task-index 0 --episode 0 --save-grid preview.png --save-gif preview.gif
 
-    # Inspect a single HDF5 file directly:
-    uv run python -m keeper.data.inspect --file /mnt/ssd/libero/libero_spatial/..._demo.hdf5 \\
-        --demo 0 --save-grid preview.png
+    # Watch all recorded cameras loop directly (no simulator needed):
+    uv run python -m keeper.data.inspect --suite libero_spatial --task-index 0 --episode 1 --viewer
 
-    # Replay live in MuJoCo (lazy-imports libero/robosuite only when requested):
-    uv run python -m keeper.data.inspect --file /mnt/ssd/libero/libero_spatial/..._demo.hdf5 \\
-        --demo 0 --mujoco --viewer
+    # Replay in MuJoCo and loop both cameras (recorded vs. sim) until the window is closed:
+    uv run python -m keeper.data.inspect --suite libero_spatial --task-index 0 --demo 1 --mujoco --viewer
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import argparse
 from collections.abc import Sequence
 import importlib
 from pathlib import Path
+import time
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -152,6 +157,185 @@ def save_side_by_side_gif(
     return dest
 
 
+# ---------------------------------------------- multi-camera looping viewer
+
+
+def _resize_panel(img: np.ndarray, target_h: int) -> np.ndarray:
+    """Resize one ``(H, W, 3)`` uint8 RGB panel to height ``target_h`` preserving aspect ratio."""
+    h, w, _ = img.shape
+    if h == target_h:
+        return np.ascontiguousarray(img)
+    target_w = max(int(round(w * (target_h / h))), 1)
+    return np.asarray(Image.fromarray(img).resize((target_w, target_h), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+
+def compose_viewer_frame(
+    rgb_step: np.ndarray,
+    *,
+    cameras: Sequence[str],
+    step_idx: int,
+    total_steps: int,
+    control_hz: float,
+    compare_step: np.ndarray | None = None,
+    source_label: str = "rec",
+    panel_size: int = 320,
+    paused: bool = False,
+    status: str = "",
+) -> np.ndarray:
+    """Compose one multi-camera viewer frame ``(H_out, W_out, 3)`` uint8 RGB with headers and HUD.
+
+    Stacks all configured cameras horizontally (e.g. ``rec:agentview |
+    rec:eye_in_hand``). When ``compare_step`` is supplied, adds a matching
+    simulator row directly underneath (``sim:agentview | sim:eye_in_hand``).
+    """
+    if panel_size < 32:
+        raise ValueError(f"panel_size must be >= 32; got {panel_size}")
+    n_cam = rgb_step.shape[0]
+    row_specs: list[tuple[str, np.ndarray]] = [(source_label, rgb_step)]
+    if compare_step is not None:
+        row_specs.append(("sim", compare_step))
+
+    pad = 6
+    hud_h = 24
+    label_h = 20
+
+    # Resize every camera panel once so mismatched rec vs. sim native resolutions align cleanly.
+    resized_rows: list[tuple[str, list[np.ndarray]]] = []
+    max_col_w = [0] * n_cam
+    for prefix, row_arr in row_specs:
+        panels = [_resize_panel(row_arr[c], panel_size) for c in range(n_cam)]
+        for c, p in enumerate(panels):
+            max_col_w[c] = max(max_col_w[c], p.shape[1])
+        resized_rows.append((prefix, panels))
+
+    canvas_w = sum(max_col_w) + pad * (n_cam + 1)
+    canvas_h = hud_h + len(resized_rows) * (label_h + panel_size + pad) + pad
+    canvas = Image.new("RGB", (canvas_w, canvas_h), color=(22, 22, 22))
+    draw = ImageDraw.Draw(canvas)
+
+    # Top HUD bar: step counter, timestamp, playback state, and controls hint.
+    sec = step_idx / max(control_hz, 1e-6)
+    state_parts = [f"t={step_idx}/{max(total_steps - 1, 0)} ({sec:.2f}s)"]
+    if status:
+        state_parts.append(status)
+    if paused:
+        state_parts.append("PAUSED")
+    hud_text = " | ".join(state_parts) + "   [Space] pause  [q/Esc] quit"
+    draw.text((pad, 5), hud_text, fill=(235, 235, 235))
+
+    for r_idx, (prefix, panels) in enumerate(resized_rows):
+        y0 = hud_h + r_idx * (label_h + panel_size + pad)
+        x = pad
+        for c_idx, panel in enumerate(panels):
+            cam_name = cameras[c_idx] if c_idx < len(cameras) else f"cam_{c_idx}"
+            draw.text((x + 2, y0 + 2), f"{prefix}:{cam_name}", fill=(210, 210, 210))
+            canvas.paste(Image.fromarray(panel), (x, y0 + label_h))
+            x += max_col_w[c_idx] + pad
+
+    return np.asarray(canvas, dtype=np.uint8)                     # (H_out, W_out, 3) uint8 RGB
+
+
+class _OpenCVWindow:
+    """Thin wrapper around ``cv2.imshow`` handling RGB->BGR conversion, keys, and window-close detection."""
+
+    def __init__(self, title: str, *, cv2_mod=None):
+        """Lazy-import OpenCV (unless injected for tests) and register window ``title``."""
+        if cv2_mod is None:
+            import cv2                                            # lazy: headless inspect/tests never import cv2
+
+            cv2_mod = cv2
+        self._cv2 = cv2_mod
+        self.title = title
+        self._open = True
+        self._cv2.namedWindow(self.title, self._cv2.WINDOW_AUTOSIZE)
+
+    def show(self, rgb_canvas: np.ndarray, *, delay_ms: int) -> tuple[bool, bool]:
+        """Display ``rgb_canvas`` (RGB uint8) and wait ``delay_ms`` -> ``(still_open, toggle_pause)``."""
+        if not self._open:
+            return False, False
+        bgr = np.ascontiguousarray(rgb_canvas[..., ::-1])         # OpenCV expects BGR
+        self._cv2.imshow(self.title, bgr)
+        key = self._cv2.waitKey(max(int(delay_ms), 1)) & 0xFF
+        if key in (27, ord("q"), ord("Q")):                       # Esc or q quits playback
+            self.close()
+            return False, False
+        if self._cv2.getWindowProperty(self.title, self._cv2.WND_PROP_VISIBLE) < 1:
+            self._open = False                                    # user clicked the window close button
+            return False, False
+        return True, (key == ord(" "))                            # Space toggles pause
+
+    def close(self) -> None:
+        """Close the OpenCV window cleanly (ignoring errors if already destroyed by the user)."""
+        if not self._open:
+            return
+        self._open = False
+        try:
+            self._cv2.destroyWindow(self.title)
+            self._cv2.waitKey(1)                                  # flush GUI close event on Linux/GTK/Qt
+        except Exception:                                         # window may already be destroyed on close button
+            pass
+
+
+def play_viewer(
+    rgb: np.ndarray,
+    *,
+    cameras: Sequence[str],
+    control_hz: float = 20.0,
+    compare_rgb: np.ndarray | None = None,
+    title: str = "KEEPER Inspect",
+    panel_size: int = 320,
+    source_label: str = "rec",
+    window: _OpenCVWindow | None = None,
+    cv2_mod=None,
+) -> int:
+    """Loop multi-camera playback in an OpenCV window at ``control_hz`` until closed or ``q``/``Esc``.
+
+    Returns the total number of frames rendered before the viewer exited.
+    """
+    t = int(rgb.shape[0])
+    if t == 0:
+        return 0
+    frame_period = 1.0 / max(control_hz, 1e-6)
+    win = window if window is not None else _OpenCVWindow(title, cv2_mod=cv2_mod)
+    owns_window = window is None
+
+    step = 0
+    paused = False
+    frames_shown = 0
+    try:
+        while True:
+            t0 = time.perf_counter()
+            sim_step = compare_rgb[min(step, compare_rgb.shape[0] - 1)] if compare_rgb is not None else None
+            canvas = compose_viewer_frame(
+                rgb[step],
+                cameras=cameras,
+                step_idx=step,
+                total_steps=t,
+                control_hz=control_hz,
+                compare_step=sim_step,
+                source_label=source_label,
+                panel_size=panel_size,
+                paused=paused,
+                status="loop",
+            )
+            elapsed = time.perf_counter() - t0
+            delay_ms = 30 if paused else max(int(round((frame_period - elapsed) * 1000.0)), 1)
+            still_open, toggle_pause = win.show(canvas, delay_ms=delay_ms)
+            frames_shown += 1
+            if not still_open:
+                break
+            if toggle_pause:
+                paused = not paused
+            if not paused:
+                step = (step + 1) % t                             # loop cleanly back to frame 0
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if owns_window:
+            win.close()
+    return frames_shown
+
+
 def _load_replay_hook(dataset: str):
     """Lazily import ``keeper.data.sources.<dataset>.replay.replay_episode``."""
     module_name = f"keeper.data.sources.{dataset}.replay"
@@ -184,7 +368,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--gif-stride", type=int, default=2, help="Frame stride for --save-gif.")
     parser.add_argument("--replay", "--mujoco", dest="replay", action="store_true",
                         help="Replay the episode in the source's simulator (if supported).")
-    parser.add_argument("--viewer", action="store_true", help="Open an interactive onscreen simulator window (implies --replay).")
+    parser.add_argument("--viewer", action="store_true",
+                        help="Open a looping multi-camera playback window (loops until closed; q/Esc quits, Space pauses).")
+    parser.add_argument("--viewer-size", type=int, default=320,
+                        help="Per-camera panel height in pixels for --viewer (default 320).")
     args = parser.parse_args(argv)
 
     flip = not args.no_flip
@@ -229,20 +416,61 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     print(format_episode_summary(episode, total_episodes=total_episodes, control_hz=control_hz, noop_eps=args.noop_eps))
 
+    win_title = f"KEEPER Inspect: {episode.meta.subset}/{episode.meta.task} ({episode.meta.episode_id})"
+    live_win: _OpenCVWindow | None = _OpenCVWindow(win_title) if (args.viewer and episode.rgb is not None) else None
+    viewer_aborted = False
     sim_rgb: np.ndarray | None = None
-    if args.replay or args.viewer:
-        replay_fn = _load_replay_hook(args.dataset)
-        replay = replay_fn(episode, cameras=cameras, flip_vertical=flip, viewer=args.viewer)
-        err_str = f"{replay.max_ee_pos_err:.4f} m" if replay.max_ee_pos_err is not None else "n/a"
-        print(f"[inspect] replay : steps={replay.steps}, success={replay.success}, max_ee_pos_err={err_str}")
-        sim_rgb = replay.rgb
 
-    if args.save_grid and episode.rgb is not None:
-        out = save_contact_sheet(episode.rgb, args.save_grid, cameras=cameras, compare_rgb=sim_rgb)
-        print(f"[inspect] saved contact sheet -> {out}")
-    if args.save_gif and episode.rgb is not None:
-        out = save_side_by_side_gif(episode.rgb, args.save_gif, fps=control_hz, stride=args.gif_stride, compare_rgb=sim_rgb)
-        print(f"[inspect] saved animation -> {out}")
+    try:
+        if args.replay:
+            replay_fn = _load_replay_hook(args.dataset)
+            on_step = None
+            if live_win is not None and episode.rgb is not None:
+                total_t = int(episode.rgb.shape[0])
+
+                def _stream_step(step_idx: int, sim_frame: np.ndarray) -> bool:
+                    rec_frame = episode.rgb[min(step_idx, total_t - 1)]  # type: ignore[index]
+                    canvas = compose_viewer_frame(
+                        rec_frame,
+                        cameras=cameras,
+                        step_idx=step_idx,
+                        total_steps=total_t,
+                        control_hz=control_hz,
+                        compare_step=sim_frame,
+                        panel_size=args.viewer_size,
+                        status="replaying",
+                    )
+                    still_open, _ = live_win.show(canvas, delay_ms=1)
+                    return still_open
+
+                on_step = _stream_step
+
+            replay = replay_fn(episode, cameras=cameras, flip_vertical=flip, on_step=on_step)
+            err_str = f"{replay.max_ee_pos_err:.4f} m" if replay.max_ee_pos_err is not None else "n/a"
+            print(f"[inspect] replay : steps={replay.steps}, success={replay.success}, max_ee_pos_err={err_str}")
+            sim_rgb = replay.rgb
+            viewer_aborted = bool(getattr(replay, "aborted", False))
+
+        if args.save_grid and episode.rgb is not None:
+            out = save_contact_sheet(episode.rgb, args.save_grid, cameras=cameras, compare_rgb=sim_rgb)
+            print(f"[inspect] saved contact sheet -> {out}")
+        if args.save_gif and episode.rgb is not None:
+            out = save_side_by_side_gif(episode.rgb, args.save_gif, fps=control_hz, stride=args.gif_stride, compare_rgb=sim_rgb)
+            print(f"[inspect] saved animation -> {out}")
+
+        if live_win is not None and episode.rgb is not None and not viewer_aborted:
+            play_viewer(
+                episode.rgb,
+                cameras=cameras,
+                control_hz=control_hz,
+                compare_rgb=sim_rgb,
+                title=win_title,
+                panel_size=args.viewer_size,
+                window=live_win,
+            )
+    finally:
+        if live_win is not None:
+            live_win.close()
 
 
 if __name__ == "__main__":  # run as `uv run python -m keeper.data.inspect --file ...`

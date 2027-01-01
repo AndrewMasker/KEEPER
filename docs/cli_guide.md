@@ -99,19 +99,25 @@ What it prints and checks:
 - Every available proprioception field with its shape and `[min, mean, max]`.
 - Preview images come straight from the source's upright `read_rgb()` (for LIBERO, [`orient_libero_frame`](../keeper/data/sources/libero/source.py) applies a pure vertical flip). Pass `--no-flip` only if you want to inspect raw bottom-row-first OpenGL frames.
 
-### Live simulator replay (`--replay` / `--mujoco`, `--viewer`)
+### Multi-camera looping playback & simulator replay (`--viewer`, `--replay` / `--mujoco`)
 
-Works out of the box for LIBERO after `uv sync` (`hf-libero` fetches LIBERO's 3D scene meshes/textures from HuggingFace Hub into its local cache on first sim launch):
+- **`--viewer`** opens an interactive OpenCV window displaying **all configured cameras side-by-side** (e.g. `agentview | eye_in_hand`), looping continuously at the source's `control_hz` until you close the window or press `q` / `Esc` (`Space` toggles pause; `--viewer-size` sets per-camera panel height in pixels).
+- Works **standalone** on recorded episodes with zero simulator launch, or combined with **`--mujoco` / `--replay`** to stream the live MuJoCo pass (recorded cameras on top, simulator cameras underneath) and then loop smoothly until closed:
 
 ```bash
-# Headless replay in MuJoCo: prints success + max ee_pos drift and renders recorded vs. sim comparison rows:
+# Watch all recorded cameras loop directly (no simulator needed):
+uv run python -m keeper.data.inspect \
+  --root /media/$USER/SSD/libero --suite libero_spatial --task-index 0 --demo 1 \
+  --viewer
+
+# Headless replay in MuJoCo: prints success + max ee_pos drift and saves recorded vs. sim comparison media:
 uv run python -m keeper.data.inspect \
   --root /media/$USER/SSD/libero --suite libero_spatial --task-index 0 --demo 0 \
   --mujoco --save-grid compare.png --save-gif compare.gif
 
-# Open an interactive onscreen MuJoCo window to watch the demo replay live:
+# Live MuJoCo replay + looping multi-camera playback (recorded row on top, sim row below):
 uv run python -m keeper.data.inspect \
-  --root /media/$USER/SSD/libero --suite libero_spatial --task-index 0 --demo 0 \
+  --root /media/$USER/SSD/libero --suite libero_spatial --task-index 0 --demo 1 \
   --mujoco --viewer
 ```
 

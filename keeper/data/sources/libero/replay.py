@@ -7,7 +7,7 @@ so offline CPU tests, HDF5 inspection, and token caching never import ``libero``
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import importlib.util
 import os
@@ -22,12 +22,13 @@ from .source import orient_libero_frame
 
 @dataclass(frozen=True)
 class ReplayResult:
-    """Summary and optional rendered frames from replaying a LIBERO episode in MuJoCo."""
+    """Summary and rendered upright frames from replaying a LIBERO episode in MuJoCo."""
 
-    steps: int                                                    # number of replayed action steps
+    steps: int                                                    # number of replayed steps (<= episode length if stopped early)
     success: bool                                                 # whether MuJoCo's task goal predicate succeeded
     max_ee_pos_err: float | None                                  # max L2 ee_pos drift vs. recorded demo (meters)
-    rgb: np.ndarray | None                                        # (T, n_cam, H, W, 3) uint8 upright frames (headless)
+    rgb: np.ndarray | None                                        # (T_replayed, n_cam, H, W, 3) uint8 upright frames
+    aborted: bool = False                                         # True if ``on_step`` returned False (e.g. viewer window closed)
 
 
 def _ensure_libero_config() -> None:
@@ -57,10 +58,17 @@ def replay_episode(
     *,
     cameras: Sequence[str] = DEFAULT_CAMERAS,
     flip_vertical: bool = True,
-    viewer: bool = False,
     render_size: int = 128,
+    on_step: Callable[[int, np.ndarray], bool] | None = None,
 ) -> ReplayResult:
-    """Replay ``episode`` from its saved initial MuJoCo state and actions.
+    """Replay ``episode`` offscreen in MuJoCo from its saved initial state and actions.
+
+    Always uses ``OffScreenRenderEnv`` so every requested camera (e.g. both
+    ``agentview`` and ``eye_in_hand``) is rendered into upright ``(n_cam, H, W, 3)``
+    RGB frames at each step. When ``on_step`` is supplied, calls
+    ``on_step(step_idx, frame_rgb)`` after each captured frame and stops early
+    if ``on_step`` returns ``False`` (for example when the user closes the
+    live playback window).
 
     Lazy-imports ``libero`` and ``robosuite`` only when called, so inspecting
     HDF5 files without ``--mujoco`` never initializes MuJoCo or OpenGL.
@@ -72,7 +80,6 @@ def replay_episode(
         _ensure_libero_config()
         from libero.libero import benchmark, get_libero_path
         from libero.libero.envs import OffScreenRenderEnv
-        from libero.libero.envs.env_wrapper import ControlEnv
     except ModuleNotFoundError as e:
         raise RuntimeError(
             "MuJoCo replay requires `hf-libero`, `robosuite`, and `mujoco`; run `uv sync` to install them"
@@ -99,17 +106,11 @@ def replay_episode(
         raise KeyError(f"could not match task {task!r} ({prompt!r}) inside LIBERO suite {suite!r}")
 
     bddl_path = Path(get_libero_path("bddl_files")) / task_obj.problem_folder / task_obj.bddl_file
-    env_cls = ControlEnv if viewer else OffScreenRenderEnv
-    env_kwargs = dict(
+    env = OffScreenRenderEnv(
         bddl_file_name=str(bddl_path),
         camera_heights=render_size,
         camera_widths=render_size,
     )
-    if viewer:
-        env_kwargs["has_renderer"] = True
-        env_kwargs["has_offscreen_renderer"] = True
-        env_kwargs["render_camera"] = "agentview"
-    env = env_cls(**env_kwargs)
 
     try:
         env.reset()
@@ -118,6 +119,8 @@ def replay_episode(
         ee_errs: list[float] = []
         rec_ee = episode.proprio_parts.get("ee_pos")
         success = False
+        aborted = False
+        steps_run = 0
 
         def _capture(cur_obs: dict) -> np.ndarray:
             cam_imgs = []
@@ -126,26 +129,33 @@ def replay_episode(
                 cam_imgs.append(orient_libero_frame(np.asarray(cur_obs[key], dtype=np.uint8), flip_vertical=flip_vertical))
             return np.stack(cam_imgs, axis=0)                     # (n_cam, H, W, 3)
 
-        frames.append(_capture(obs))
-        if viewer:
-            env.env.render()
+        frame0 = _capture(obs)
+        frames.append(frame0)
+        if on_step is not None and not on_step(0, frame0):
+            aborted = True
 
-        for step_idx, act in enumerate(episode.actions):
-            obs, _reward, done, _info = env.step(act.tolist())
-            if viewer:
-                env.env.render()
-            if step_idx + 1 < episode.actions.shape[0]:
-                frames.append(_capture(obs))
-            if rec_ee is not None and "robot0_eef_pos" in obs and step_idx + 1 < rec_ee.shape[0]:
-                ee_errs.append(float(np.linalg.norm(np.asarray(obs["robot0_eef_pos"]) - rec_ee[step_idx + 1])))
-            if done or env.check_success():
-                success = True
+        if not aborted:
+            for step_idx, act in enumerate(episode.actions):
+                obs, _reward, done, _info = env.step(act.tolist())
+                steps_run = step_idx + 1
+                if step_idx + 1 < episode.actions.shape[0]:
+                    frame_t = _capture(obs)
+                    frames.append(frame_t)
+                    if on_step is not None and not on_step(step_idx + 1, frame_t):
+                        aborted = True
+                if rec_ee is not None and "robot0_eef_pos" in obs and step_idx + 1 < rec_ee.shape[0]:
+                    ee_errs.append(float(np.linalg.norm(np.asarray(obs["robot0_eef_pos"]) - rec_ee[step_idx + 1])))
+                if done or env.check_success():
+                    success = True
+                if aborted:
+                    break
     finally:
         env.close()
 
     return ReplayResult(
-        steps=int(episode.actions.shape[0]),
+        steps=steps_run if steps_run > 0 else int(episode.actions.shape[0]),
         success=success,
         max_ee_pos_err=(max(ee_errs) if ee_errs else None),
-        rgb=np.stack(frames, axis=0),                             # (T, n_cam, H, W, 3) uint8 upright
+        rgb=np.stack(frames, axis=0),                             # (T_replayed, n_cam, H, W, 3) uint8 upright
+        aborted=aborted,
     )
