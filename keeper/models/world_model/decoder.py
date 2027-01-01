@@ -44,29 +44,33 @@ class MultiViewDecoder(nn.Module):
     ):
         """Build patch + camera query embeddings, cross-attention stack, and linear output head."""
         super().__init__()
-        if num_cameras < 1:
+        if num_cameras < 1:                                                                      # at least one camera view is required to build cam_emb
             raise ValueError(f"num_cameras must be >= 1; got {num_cameras}")
-        self.num_cameras = num_cameras
-        self.n_patches = n_patches
-        self.d_viz = d_viz
+        self.num_cameras = num_cameras                                                           # number of camera views decoded in parallel
+        self.n_patches = n_patches                                                               # spatial VLM tokens per camera (square patch grid)
+        self.d_viz = d_viz                                                                       # VLM visual token width predicted per patch
 
-        self.visual_emb = PatchPositionEmbedding(d_out=d_dec, n_patches=n_patches, d_pos=d_pos)  # (1, P, d_dec)
-        self.cam_emb = nn.Parameter(torch.randn(1, num_cameras, 1, d_dec) * 0.02)                # (1, n_cam, 1, d_dec)
-        self.transformer = Transformer(
-            dim=d_dec, depth=depth, n_heads=n_heads,
-            d_x_kv=d_K, hidden_ratio=hidden_ratio, dropout=dropout, qk_norm=qk_norm,
+        # Build shared 2D patch queries, per-camera identity offsets, cross-attention stack over K, and output head.
+        self.visual_emb = PatchPositionEmbedding(d_out=d_dec, n_patches=n_patches, d_pos=d_pos)  # (1, P, d_dec) shared 2D sin-cos patch queries
+        self.cam_emb = nn.Parameter(torch.randn(1, num_cameras, 1, d_dec) * 0.02)                # (1, n_cam, 1, d_dec) learned per-camera offset
+        self.transformer = Transformer(                                                          # cross-attention only: patch queries read from K
+            dim=d_dec, depth=depth, n_heads=n_heads,                                             # decoder query width and attention head count
+            d_x_kv=d_K, hidden_ratio=hidden_ratio, dropout=dropout, qk_norm=qk_norm,             # keys/values are K slots of width d_K
         )
-        self.visual_head = nn.Linear(d_dec, d_viz)                                               # (B, n_cam*P, d_dec) -> d_viz
+        self.visual_head = nn.Linear(d_dec, d_viz)                                               # (B, n_cam * P, d_dec) -> (B, n_cam * P, d_viz)
 
     def forward(self, K: torch.Tensor) -> torch.Tensor:
         """Decode all cameras' standardized visual tokens ``(B, num_cameras, n_patches, d_viz)`` from ``K``."""
-        if K.ndim != 3:
+        if K.ndim != 3:                                                                          # require batched 3D belief tokens before expanding queries
             raise ValueError(f"expected 3D K (B, n_K, d_K), got shape {tuple(K.shape)}")
-        B = K.shape[0]
-        # Broadcast (1, 1, P, d_dec) + (1, n_cam, 1, d_dec) -> (1, n_cam * P, d_dec) -> (B, n_cam * P, d_dec).
-        pos = self.visual_emb().unsqueeze(1)                                                     # (1, 1, P, d_dec)
-        queries = (pos + self.cam_emb).flatten(1, 2).expand(B, -1, -1)                           # (B, n_cam * P, d_dec)
-        mark_cudagraph_step(self.transformer)
-        y = self.transformer(x_q=queries, x_kv=K)                                                # (B, n_cam * P, d_dec)
-        out = self.visual_head(y)                                                                # (B, n_cam * P, d_viz)
-        return out.unflatten(1, (self.num_cameras, self.n_patches))                              # (B, n_cam, P, d_viz)
+        B = K.shape[0]                                                                           # batch size
+
+        # Build per-(camera, patch) queries by broadcasting shared 2D patch positions with camera embeddings.
+        pos = self.visual_emb().unsqueeze(1)                                                     # (1, 1, P, d_dec) shared spatial layout across views
+        queries = (pos + self.cam_emb).flatten(1, 2).expand(B, -1, -1)                           # (1, n_cam, P, d_dec) -> (B, n_cam * P, d_dec) zero-copy view
+
+        # Cross-attend every patch query into K, project to VLM token width, and restore the (camera, patch) grid.
+        mark_cudagraph_step(self.transformer)                                                    # mark step boundary for CUDA-graph-compiled transformer calls
+        y = self.transformer(x_q=queries, x_kv=K)                                                # (B, n_cam * P, d_dec) decoded patch features from K
+        out = self.visual_head(y)                                                                # (B, n_cam * P, d_viz) dataset-standardized VLM token predictions
+        return out.unflatten(1, (self.num_cameras, self.n_patches))                              # (B, n_cam, P, d_viz) standardized multi-view visual tokens

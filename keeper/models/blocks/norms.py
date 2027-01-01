@@ -52,7 +52,7 @@ class SphericalNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """(..., d) -> (..., d): divide each token by max(||x||_2, eps)."""
-        return F.normalize(x, p=2, dim=-1, eps=self.eps)            # unit sphere along the feature axis
+        return F.normalize(x, p=2, dim=-1, eps=self.eps)            # project each token onto the L2 unit sphere
 
 
 def make_K_norm(name: str, d_K: int) -> nn.Module:
@@ -65,15 +65,16 @@ def make_K_norm(name: str, d_K: int) -> nn.Module:
     Returns:
         An ``nn.Module`` mapping ``(..., d_K) -> (..., d_K)``.
     """
+    # Select a parameter-free, idempotent projection so norm(norm(K)) == norm(K) holds at initialization.
     match name:
-        case "layernorm":
-            return nn.LayerNorm(d_K, elementwise_affine=False)            # zero mean, unit variance per token
-        case "rmsnorm":
+        case "layernorm":                                           # zero mean + unit variance per token (||k||_2 = sqrt(d_K))
+            return nn.LayerNorm(d_K, elementwise_affine=False)      # affine=False keeps the map strictly idempotent
+        case "rmsnorm":                                             # unit RMS per token (||k||_2 = sqrt(d_K))
             # Explicit eps avoids PyTorch's dtype-dependent default (~7.8e-3 in bf16 vs ~1.2e-7 in fp32).
-            return nn.RMSNorm(d_K, eps=1e-6, elementwise_affine=False)    # radius sqrt(d_K) sphere, O(1) per dim
-        case "sphericalnorm":
-            return SphericalNorm()                                        # unit sphere (radius 1); see module docstring on scale
-        case _:                                                           # fail loudly on unknown norm names
+            return nn.RMSNorm(d_K, eps=1e-6, elementwise_affine=False)  # radius sqrt(d_K) sphere, O(1) per coordinate
+        case "sphericalnorm":                                       # L2 unit sphere (||k||_2 = 1)
+            return SphericalNorm()                                  # radius-1 sphere; see module docstring on coordinate scale
+        case _:                                                     # fail loudly on typos or unsupported norm names
             raise ValueError(f"norm must be one of {K_NORMS}; got {name!r}")
 
 
@@ -85,14 +86,15 @@ def K_coord_scale(name: str, d_K: int) -> float:
     - ``"sphericalnorm"``: tokens have L2 radius ``1`` -> per-coordinate RMS
       ``1 / sqrt(d_K)``.
     """
-    if d_K < 1:                                                           # width must be positive before taking sqrt
+    if d_K < 1:                                                     # width must be positive before taking sqrt
         raise ValueError(f"d_K must be >= 1; got {d_K}")
+    # Return the RMS magnitude of a single coordinate on the active norm's manifold.
     match name:
-        case "layernorm" | "rmsnorm":
-            return 1.0                                                    # per-coordinate RMS is 1
-        case "sphericalnorm":
-            return 1.0 / math.sqrt(d_K)                                   # per-coordinate RMS is 1 / sqrt(d_K)
-        case _:                                                           # fail loudly on unknown norm names
+        case "layernorm" | "rmsnorm":                               # radius sqrt(d_K) / sqrt(d_K) = 1.0 per coordinate
+            return 1.0                                              # O(1) per-coordinate RMS
+        case "sphericalnorm":                                       # radius 1 / sqrt(d_K) per coordinate
+            return 1.0 / math.sqrt(d_K)                             # shrinks with width to keep total L2 norm = 1
+        case _:                                                     # fail loudly on unknown norm names
             raise ValueError(f"norm must be one of {K_NORMS}; got {name!r}")
 
 
@@ -111,9 +113,9 @@ def K_noise_sigma(noise_scale: float, name: str, d_K: int) -> float:
     Returns:
         Per-coordinate Gaussian standard deviation ``sigma``.
     """
-    if noise_scale < 0:                                                   # standard deviation is non-negative
+    if noise_scale < 0:                                             # standard deviation must be non-negative (0 disables noise)
         raise ValueError(f"noise_scale must be >= 0; got {noise_scale}")
-    return float(noise_scale) * K_coord_scale(name, d_K)                  # linear in per-coordinate RMS
+    return float(noise_scale) * K_coord_scale(name, d_K)            # scale linearly with coordinate RMS for norm-invariant angle
 
 
 def K_var_gamma(gamma_var: float, name: str, d_K: int) -> float:
@@ -124,9 +126,9 @@ def K_var_gamma(gamma_var: float, name: str, d_K: int) -> float:
     ``sphericalnorm``), so one ``loss.gamma_var`` asks for the same relative
     spread across norms.
     """
-    if gamma_var < 0:                                                     # standard deviation target is non-negative
+    if gamma_var < 0:                                               # standard deviation floor must be non-negative
         raise ValueError(f"gamma_var must be >= 0; got {gamma_var}")
-    return float(gamma_var) * K_coord_scale(name, d_K)                    # linear in per-coordinate RMS
+    return float(gamma_var) * K_coord_scale(name, d_K)              # std scales linearly with per-coordinate RMS
 
 
 def K_dist_tau(tau: float, name: str, d_K: int) -> float:
@@ -137,7 +139,7 @@ def K_dist_tau(tau: float, name: str, d_K: int) -> float:
     ``1 / d_K`` under ``sphericalnorm``), so one ``loss.tau`` sets the same
     angular free-distance floor across norms.
     """
-    if tau < 0:                                                           # squared distance floor is non-negative
+    if tau < 0:                                                     # squared-distance floor must be non-negative
         raise ValueError(f"tau must be >= 0; got {tau}")
-    scale = K_coord_scale(name, d_K)
-    return float(tau) * (scale * scale)                                   # quadratic in per-coordinate RMS
+    scale = K_coord_scale(name, d_K)                                # per-coordinate RMS of the active norm
+    return float(tau) * (scale * scale)                             # squared coordinate differences scale quadratically in RMS
