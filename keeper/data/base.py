@@ -45,6 +45,9 @@ class EpisodeMeta:
     cache_rel_path: str                                           # POSIX relative path under cache root (<source>/<subset>/<task>_tokens.h5)
     source_rel_path: str = ""                                     # optional POSIX relative path under data root for cache audit attrs
     locator: Any = None                                           # opaque, picklable source locator (never serialized to cache/stats)
+    success: bool = True                                          # episode success indicator (True for expert demos; True/False for online rollouts)
+    outcome: str = "demo"                                         # outcome category: "demo" | "online_success" | "online_failure"
+    noise_level: float = 0.0                                      # exploration noise level used when collecting online rollouts
 
 
 @dataclass

@@ -1,0 +1,16 @@
+# Stage-2/3a Value training runner config group.
+# Settings and defaults live in keeper/models/value_train/config.py (ValueTrainConfig).
+
+defaults:
+  - value_train_schema
+  - _self_
+
+frameskip: ${data.frameskip}         # linked from active dataset group
+value: ${value}                      # active ValueHead plugin from configs/value/
+encoder:
+  name: ${encoder.name}              # active VLM plugin (truncated multimodal LLM only)
+  model_id: ${encoder.model_id}
+  text_layers: ${encoder.text_layers}
+  load_vision: false                 # vision tower not needed; consumes D_vis(K) tokens directly
+  load_text: true
+  load_lm_head: false

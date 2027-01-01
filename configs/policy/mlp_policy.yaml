@@ -1,0 +1,9 @@
+# Minimal MLP reference Policy plugin config group.
+# Settings and defaults live in keeper/models/policies/mlp_policy/config.py (MLPPolicyConfig).
+
+defaults:
+  - mlp_policy_schema
+  - _self_
+
+action_dim: ${data.action_dim}       # linked from active dataset group
+frameskip: ${data.frameskip}         # linked from active dataset group

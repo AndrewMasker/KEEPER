@@ -1,0 +1,6 @@
+# Closed-loop online evaluation and Stage-3 rollout collection suite.
+# Settings and defaults live in keeper/config/schema.py (RolloutEvalSuiteConfig).
+
+defaults:
+  - rollout_eval_schema
+  - _self_

@@ -67,17 +67,28 @@ class MultiHeadAttention(nn.Module):
         self.to_out = nn.Linear(dim, d_x_q)                            # (B, n_q, dim) -> (B, n_q, d_x_q)
 
     def forward(self, x_q: torch.Tensor, x_kv: torch.Tensor | None = None,
-                return_attn: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
+                return_attn: bool = False,
+                kv_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
         """(x_q, x_kv) -> (attended tokens, softmax weights or None).
 
         When ``return_attn`` is False, uses ``F.scaled_dot_product_attention``
         (Flash / memory-efficient kernels on GPU). When True, computes the
         attention matrix explicitly so callers can inspect entropy.
+
+        Args:
+            x_q: query tokens ``(B, n_q, d_x_q)``.
+            x_kv: optional key/value tokens ``(B, n_kv, d_x_kv)`` (defaults to ``x_q``).
+            return_attn: if True, compute explicit softmax weights ``(B, n_heads, n_q, n_kv)``.
+            kv_mask: optional boolean validity mask ``(B, n_kv)`` where ``True``
+                means attend and ``False`` masks out padding positions.
         """
         if x_kv is None:                                               # self-attention: keys and values come from x_q
             x_kv = x_q
         B, n_q, _ = x_q.shape                                          # batch size and number of query tokens
         n_kv = x_kv.shape[1]                                           # number of key/value tokens
+        if kv_mask is not None:                                        # validate key/value padding mask eagerly
+            if kv_mask.shape != (B, n_kv) or kv_mask.dtype != torch.bool:
+                raise ValueError(f"kv_mask must be bool of shape {(B, n_kv)}, got {kv_mask.dtype} {tuple(kv_mask.shape)}")
 
         # Project and move the head axis before sequence length: (B, n_heads, n_q, d_head).
         q = self.to_q(self.norm_x_q(x_q)).reshape(B, n_q, self.n_heads, self.d_head).transpose(1, 2)
@@ -92,11 +103,15 @@ class MultiHeadAttention(nn.Module):
             k = self.k_norm(k)
 
         if return_attn:                                                # explicit attention for entropy diagnostics
-            attn = (q @ k.transpose(-2, -1) * (self.d_head ** -0.5)).softmax(dim=-1)  # (B, n_heads, n_q, n_kv)
+            logits = q @ k.transpose(-2, -1) * (self.d_head ** -0.5)   # (B, n_heads, n_q, n_kv)
+            if kv_mask is not None:
+                logits = logits.masked_fill(~kv_mask[:, None, None, :], float("-inf"))
+            attn = logits.softmax(dim=-1)                              # (B, n_heads, n_q, n_kv)
             out = attn @ v                                             # (B, n_heads, n_q, d_head)
         else:                                                          # fused SDPA kernel
             attn = None
-            out = F.scaled_dot_product_attention(q, k, v)              # (B, n_heads, n_q, d_head)
+            sdpa_mask = None if kv_mask is None else kv_mask[:, None, None, :]  # PyTorch SDPA: True = attend, False = mask
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=sdpa_mask)  # (B, n_heads, n_q, d_head)
 
         out = out.transpose(1, 2).reshape(B, n_q, -1)                  # merge heads back: (B, n_q, dim)
         return self.to_out(out), attn                                  # map back to query token width: (B, n_q, d_x_q)
@@ -161,11 +176,12 @@ class TransformerBlock(nn.Module):
         self.attention = MultiHeadAttention(d_x_q=dim, d_x_kv=d_x_kv, dim=dim, n_heads=n_heads, qk_norm=qk_norm)
         self.mlp = TransformerMLP(dim=dim, hidden_ratio=hidden_ratio, dropout=dropout)
 
-    def forward(self, x_q: torch.Tensor, x_kv: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, x_q: torch.Tensor, x_kv: torch.Tensor | None = None,
+                kv_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Apply attention residual then MLP residual to ``x_q``, returning (B, n_q, dim)."""
         if x_kv is None:                                               # self-attention
             x_kv = x_q
-        attention_out, _ = self.attention(x_q, x_kv)                   # (B, n_q, dim); discard attention weights
+        attention_out, _ = self.attention(x_q, x_kv, kv_mask=kv_mask)  # (B, n_q, dim); discard attention weights
         x_q = x_q + attention_out                                      # attention residual
         return x_q + self.mlp(x_q)                                     # MLP residual
 
@@ -203,10 +219,11 @@ class Transformer(nn.Module):
         ])
         self.final_norm = nn.LayerNorm(dim)                            # pre-norm stacks end with one final norm
 
-    def forward(self, x_q: torch.Tensor, x_kv: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, x_q: torch.Tensor, x_kv: torch.Tensor | None = None,
+                kv_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Pass ``x_q`` through every block (attending to ``x_kv`` if given) and ``final_norm``."""
         for block in self.blocks:
-            x_q = block(x_q, x_kv)                                     # (B, n_q, dim)
+            x_q = block(x_q, x_kv, kv_mask=kv_mask)                    # (B, n_q, dim)
         return self.final_norm(x_q)                                    # (B, n_q, dim)
 
 

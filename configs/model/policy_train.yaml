@@ -1,0 +1,16 @@
+# Stage-2/3b Policy training runner config group.
+# Settings and defaults live in keeper/models/policy_train/config.py (PolicyTrainConfig).
+
+defaults:
+  - policy_train_schema
+  - _self_
+
+frameskip: ${data.frameskip}         # linked from active dataset group
+policy: ${policy}                    # active Policy plugin from configs/policy/
+encoder:
+  name: ${encoder.name}              # active VLM plugin (text-only for cached G_llm)
+  model_id: ${encoder.model_id}
+  text_layers: ${encoder.text_layers}
+  load_vision: false                 # vision tower not needed during policy training
+  load_text: true
+  load_lm_head: false

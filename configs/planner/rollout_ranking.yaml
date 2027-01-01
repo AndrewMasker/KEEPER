@@ -1,0 +1,6 @@
+# Simple closed-loop rollout ranking planner config group.
+# Settings and defaults live in keeper/planning/config.py (RolloutPlannerConfig).
+
+defaults:
+  - rollout_ranking_schema
+  - _self_

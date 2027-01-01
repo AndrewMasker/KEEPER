@@ -1,0 +1,263 @@
+"""Thin Stage-2 / Stage-3a training wrapper for any swappable ``ValueHead`` plugin.
+
+Keeps every ``ValueHead`` plugin under ``keeper/models/values/<name>/`` focused
+strictly on scoring ``(K, H_vlm, H_mask)`` while ``ValueTrainModel`` handles:
+
+1. Frozen ``WorldModel.sample_beliefs(batch)`` for the 50/50 closed-loop ``K``
+   / open-loop ``K_hat`` supervision mix.
+2. Un-standardizing ``D_vis(K)`` back to the frozen VLM's exact raw projector
+   scale via ``world_model.decode_visual_raw(K)`` before calling
+   ``encoder.encode_multimodal(O_hat_vlm, prompts)``.
+3. Cross-task negative sampling (pairing ``K`` with a different task's prompt
+   with probability ``p_neg`` and assigning target ``0.0``).
+4. Stage-2/3a target computation: ``progress``, ``dmc`` (discounted Monte
+   Carlo), and ``td`` (1-step bootstrapped TD with an EMA target tower updated
+   via ``on_optimizer_step()``).
+5. Saving **only** ``self.value`` weights in ``trainable_state_dict()``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import copy
+from pathlib import Path
+import random
+from typing import Any
+
+from omegaconf import OmegaConf
+import torch
+from torch import nn
+
+from keeper.encoders.base import VLMEncoder
+from keeper.models.policy_train.model import _freeze_module, _load_frozen_world_model, _load_paraphrases, _sample_prompts
+from keeper.models.values.base import ValueHead
+from keeper.models.world_model import WorldModel
+from keeper.registry import build_encoder, build_value
+
+from .config import ValueTrainConfig
+
+
+def apply_cross_task_negatives(
+    prompts: Sequence[str],
+    tasks: Sequence[str],
+    targets: torch.Tensor,
+    *,
+    p_neg: float,
+) -> tuple[list[str], torch.Tensor, torch.Tensor]:
+    """With probability ``p_neg``, pair item ``i`` with a prompt from a different task and set target ``0.0``.
+
+    Items whose batch contains no other task are left untouched so same-task
+    batches never create false negatives.
+
+    Returns ``(new_prompts, new_targets, is_neg_mask)``.
+    """
+    n = len(prompts)
+    out_prompts = list(prompts)
+    out_targets = targets.clone()
+    is_neg = torch.zeros((n,), dtype=torch.bool, device=targets.device)
+    if p_neg <= 0.0 or n < 2:
+        return out_prompts, out_targets, is_neg
+
+    # Map each unique task to donor indices with a *different* task.
+    by_task: dict[str, list[int]] = {}
+    for i, t in enumerate(tasks):
+        by_task.setdefault(t, []).append(i)
+    if len(by_task) < 2:                                          # single-task batch: cannot form cross-task negatives
+        return out_prompts, out_targets, is_neg
+
+    all_idx = list(range(n))
+    for i in range(n):
+        if random.random() >= p_neg:
+            continue
+        donors = [j for j in all_idx if tasks[j] != tasks[i]]
+        if not donors:
+            continue
+        j = random.choice(donors)
+        out_prompts[i] = prompts[j]
+        out_targets[i] = 0.0
+        is_neg[i] = True
+    return out_prompts, out_targets, is_neg
+
+
+class ValueTrainModel(nn.Module):
+    """Runnable ``keeper/train.py`` wrapper for training any ``ValueHead`` plugin on a frozen ``WorldModel``.
+
+    Args:
+        cfg: ``ValueTrainConfig`` dataclass.
+        world_model: optional pre-built frozen ``WorldModel`` (overrides ``cfg.wm_run``).
+        encoder: optional pre-built frozen ``VLMEncoder`` (overrides ``cfg.encoder``).
+        value: optional pre-built ``ValueHead`` (overrides ``cfg.value``).
+    """
+
+    CONFIG_CLS = ValueTrainConfig
+
+    def __init__(
+        self,
+        cfg: ValueTrainConfig | None = None,
+        *,
+        world_model: WorldModel | None = None,
+        encoder: VLMEncoder | None = None,
+        value: ValueHead | None = None,
+    ):
+        """Load/freeze WM + encoder, build trainable ValueHead, and optionally create an EMA target tower."""
+        super().__init__()
+        self.cfg = cfg = ValueTrainConfig() if cfg is None else cfg
+        self._fused_optimizer = False
+        self._paraphrases = _load_paraphrases(cfg.paraphrases_path)
+
+        if world_model is None:
+            if not cfg.wm_run:
+                raise ValueError("value_train requires model.wm_run (or an injected world_model)")
+            world_model = _load_frozen_world_model(cfg.wm_run, cfg.wm_checkpoint)
+        else:
+            _freeze_module(world_model)
+        self.world_model: WorldModel = world_model
+
+        if encoder is None:
+            encoder = build_encoder(cfg.encoder)
+        _freeze_module(encoder)                                   # type: ignore[arg-type]
+        self.encoder: VLMEncoder = encoder
+
+        self.value: ValueHead = build_value(cfg.value) if value is None else value
+
+        if cfg.checkpoint:                                        # optional Stage-2 -> Stage-3a value init
+            from keeper.runs import load_model_state
+
+            payload = torch.load(Path(cfg.checkpoint), map_location="cpu", weights_only=True)
+            state = payload["model"]
+            if all(k.startswith("value.") for k in state):
+                state = {k.removeprefix("value."): v for k, v in state.items()}
+            load_model_state(self.value, state)                   # type: ignore[arg-type]
+
+        # Optional frozen EMA target tower for Stage-3a TD bootstrapping (excluded from checkpoints).
+        self.ema_value: nn.Module | None = None
+        if cfg.target_mode == "td":
+            self.ema_value = copy.deepcopy(self.value)            # type: ignore[arg-type]
+            _freeze_module(self.ema_value)
+
+    @classmethod
+    def from_config(cls, cfg: ValueTrainConfig | Mapping[str, Any], **kwargs: Any) -> "ValueTrainModel":
+        """Build ``ValueTrainModel`` from a ``ValueTrainConfig`` or mapping, failing loudly on unknown keys."""
+        if isinstance(cfg, ValueTrainConfig):
+            return cls(cfg, **kwargs)
+        resolved = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(ValueTrainConfig), dict(cfg)))
+        return cls(resolved, **kwargs)
+
+    def train(self, mode: bool = True) -> "ValueTrainModel":
+        """Keep frozen WM, encoder, and optional EMA target tower in eval mode while toggling ``self.value``."""
+        super().train(mode)
+        self.world_model.eval()
+        if isinstance(self.encoder, nn.Module):
+            self.encoder.eval()
+        if self.ema_value is not None:
+            self.ema_value.eval()
+        return self
+
+    def configure_perf(self, perf: Any) -> None:
+        """Apply resolved perf settings (fused AdamW flag and optional value compile hook)."""
+        self._fused_optimizer = bool(perf.fused_optimizer)
+        hook = getattr(self.value, "configure_perf", None)
+        if hook is not None:
+            hook(perf)
+
+    @torch.no_grad()
+    def on_optimizer_step(self) -> None:
+        """Polyak-update the frozen EMA target tower after each optimizer step (active when ``target_mode == 'td'``)."""
+        if self.ema_value is None:
+            return
+        tau = self.cfg.ema_tau
+        assert isinstance(self.value, nn.Module)
+        for p_ema, p in zip(self.ema_value.parameters(), self.value.parameters(), strict=True):
+            p_ema.lerp_(p.data, tau)
+
+    @torch.no_grad()
+    def _compute_targets(
+        self,
+        sampled: Any,
+        prompts: Sequence[str],
+    ) -> torch.Tensor:
+        """Compute scalar float32 value targets ``(N,)`` in ``[0, 1]`` for the active ``target_mode``."""
+        mode = self.cfg.target_mode
+        if mode == "progress":
+            return sampled.progress.float().clamp(0.0, 1.0) * sampled.success.float()
+
+        # Remaining chunk steps to the end of the episode.
+        rem_env = (sampled.episode_length - 1 - sampled.step_index).clamp(min=0).float()
+        rem_chunks = rem_env / float(self.cfg.frameskip)
+        if mode == "dmc":
+            return (self.cfg.gamma ** rem_chunks) * sampled.success.float()
+
+        # mode == "td": 1-step bootstrapped TD using the frozen EMA target tower on K_next.
+        assert self.ema_value is not None
+        is_terminal = rem_env <= float(self.cfg.frameskip)
+        reward = torch.where(is_terminal, sampled.success.float(), torch.zeros_like(rem_env))
+        done = is_terminal.float()
+        O_next = self.world_model.decode_visual_raw(sampled.K_next)
+        H_next, M_next = self.encoder.encode_multimodal(O_next, prompts)
+        v_next = self.ema_value.score(sampled.K_next, H_next, M_next).float().clamp(0.0, 1.0)
+        return (reward + self.cfg.gamma * (1.0 - done) * v_next).clamp(0.0, 1.0)
+
+    def loss(self, batch: Mapping[str, Any]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Extract 50/50 closed/open beliefs, decode to raw VLM scale, run frozen VLM, and train ``self.value``."""
+        sampled = self.world_model.sample_beliefs(
+            batch,
+            open_horizon=self.cfg.open_horizon,
+            open_fraction=self.cfg.open_fraction,
+            samples_per_window=self.cfg.samples_per_window,
+        )
+        prompts = _sample_prompts(sampled.prompts, self._paraphrases, training=self.training)
+        targets = self._compute_targets(sampled, prompts)
+        prompts, targets, is_neg = apply_cross_task_negatives(
+            prompts, sampled.tasks, targets, p_neg=self.cfg.p_neg,
+        )
+
+        # Decode K -> un-standardized raw VLM projector scale -> frozen truncated VLM multimodal pass.
+        with torch.no_grad():
+            O_hat_vlm = self.world_model.decode_visual_raw(sampled.K)     # (N, n_cam, P, visual_dim) raw scale
+            H_vlm, H_mask = self.encoder.encode_multimodal(O_hat_vlm, prompts)
+
+        loss, parts = self.value.loss(sampled.K, H_vlm, H_mask, targets)
+        out_parts = {
+            **parts,
+            "neg_frac": is_neg.float().mean(),
+            "open_frac": sampled.is_open.float().mean(),
+        }
+        return loss, out_parts
+
+    # ---------------------------------------------------- framework contract
+
+    def trainable_state_dict(self) -> dict[str, torch.Tensor]:
+        """Save only ``self.value`` weights (frozen WM, encoder, and EMA copy are excluded)."""
+        return {k: v for k, v in self.state_dict().items() if k.startswith("value.")}
+
+    def train_window(self) -> tuple[int, int]:
+        """``(window_len, frameskip)`` requested by ``keeper/train.py``."""
+        return self.cfg.window_len, self.cfg.frameskip
+
+    def configure_optimizers(self) -> list[torch.optim.Optimizer]:
+        """AdamW over ``self.value`` parameters only (weight decay on linear/conv weights only)."""
+        assert isinstance(self.value, nn.Module)
+        decay_ids = {
+            id(mod.weight)
+            for mod in self.value.modules()
+            if isinstance(mod, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d))
+        }
+        decay, no_decay = [], []
+        for p in self.value.parameters():
+            if not p.requires_grad:
+                continue
+            (decay if id(p) in decay_ids else no_decay).append(p)
+        groups = []
+        if decay:
+            groups.append({"params": decay, "weight_decay": self.cfg.weight_decay})
+        if no_decay:
+            groups.append({"params": no_decay, "weight_decay": 0.0})
+        return [torch.optim.AdamW(groups, lr=self.cfg.lr, fused=self._fused_optimizer)]
+
+    def optimization_settings(self) -> dict[str, Any]:
+        """Training-loop controls read by ``keeper/train.py``."""
+        return {
+            "grad_clip": self.cfg.grad_clip,
+            "warmup_steps": self.cfg.warmup_steps,
+            "lr_schedule": self.cfg.lr_schedule,
+        }

@@ -1,0 +1,6 @@
+# Stage-1 world-model offline diagnostics suite.
+# Settings and defaults live in keeper/config/schema.py (WMDiagnosticsSuiteConfig).
+
+defaults:
+  - wm_diagnostics_schema
+  - _self_

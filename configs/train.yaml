@@ -1,0 +1,20 @@
+# Training entry config for `uv run python -m keeper.train`.
+# Settings and defaults live in keeper/config/schema.py (TrainSchema, TrainSettings, TrainPerfSettings).
+#
+# Examples:
+#   uv run python -m keeper.train                                                  # Stage 1 WM on LIBERO
+#   uv run python -m keeper.train model=policy_train model.wm_run=runs/wm/...      # Stage 2 Policy BC
+#   uv run python -m keeper.train model=value_train  model.wm_run=runs/wm/...      # Stage 2 Value Tower
+
+defaults:
+  - train_schema
+  - model: world_model
+  - data: libero
+  - encoder: smolvlm
+  - policy: mlp_policy
+  - value: vlm_value
+  - _self_
+
+hydra:
+  run:
+    dir: runs/${name}/${now:%Y%m%d_%H%M%S}

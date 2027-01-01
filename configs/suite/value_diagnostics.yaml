@@ -1,0 +1,6 @@
+# Stage-2/3 offline value calibration & ranking diagnostics suite.
+# Settings and defaults live in keeper/config/schema.py (ValueDiagnosticsSuiteConfig).
+
+defaults:
+  - value_diagnostics_schema
+  - _self_
