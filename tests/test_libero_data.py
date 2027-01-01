@@ -31,7 +31,7 @@ from keeper.data.base import cache_file_for_episode, detect_noop_steps
 from keeper.data.cache import build_token_cache
 from keeper.data.config import ENV_DATA_ROOT, MixtureDataConfig, resolve_data_path
 from keeper.data.datasets import WindowDataset, build_datasets, compute_train_stats
-from keeper.data.inspect import main as inspect_cli_main
+from keeper.data.inspect import compose_viewer_frame, main as inspect_cli_main, play_viewer
 from keeper.data.sources.libero.config import DEFAULT_PROPRIO_KEYS, LiberoDataConfig
 from keeper.data.sources.libero.download import download_libero, expand_suite_names
 from keeper.data.sources.libero.replay import _ensure_libero_config, replay_episode
@@ -347,6 +347,147 @@ def test_inspect_cli_prints_summary_saves_preview_media_and_reports_missing_sim(
     monkeypatch.setitem(sys.modules, "libero.libero.envs", fake_envs)
     with pytest.raises(ImportError):
         replay_episode(ep)
+
+
+def test_multi_camera_viewer_loops_handles_controls_and_streams_replay(fake_libero, monkeypatch):
+    """Multi-camera viewer composes all cameras + rec/sim rows, swaps RGB->BGR, loops, pauses, closes cleanly, and streams replay."""
+    # 1. compose_viewer_frame: 1-row (recorded) vs. 2-row (rec + sim) and mismatched native resolutions.
+    rec_step = np.zeros((2, 32, 32, 3), dtype=np.uint8)
+    rec_step[0, :, :, 0] = 250                                     # camera 0 bright red
+    rec_step[1, :, :, 2] = 250                                     # camera 1 bright blue
+    sim_step = np.full((2, 48, 48, 3), 100, dtype=np.uint8)        # different native resolution aligns cleanly
+
+    one_row = compose_viewer_frame(rec_step, cameras=("agentview", "eye_in_hand"),
+                                   step_idx=0, total_steps=10, control_hz=20.0, panel_size=64)
+    two_row = compose_viewer_frame(rec_step, cameras=("agentview", "eye_in_hand"),
+                                   step_idx=0, total_steps=10, control_hz=20.0, compare_step=sim_step, panel_size=64)
+    assert one_row.shape[1] == two_row.shape[1]                    # same width (2 side-by-side cameras)
+    assert two_row.shape[0] > one_row.shape[0] + 64                # second row added for sim cameras
+    with pytest.raises(ValueError, match="panel_size"):
+        compose_viewer_frame(rec_step, cameras=("agentview", "eye_in_hand"),
+                             step_idx=0, total_steps=10, control_hz=20.0, panel_size=16)
+
+    # 2. Fake cv2 module proving RGB->BGR conversion, continuous looping past T, Space pause, and close via X or 'q'.
+    class _FakeCV2:
+        WINDOW_AUTOSIZE = 1
+        WND_PROP_VISIBLE = 2
+
+        def __init__(self, keys: list[int], close_after_visible_checks: int | None = None):
+            self._keys = list(keys)
+            self._close_after = close_after_visible_checks
+            self.shown_bgr: list[np.ndarray] = []
+            self.destroyed = 0
+            self._vis_calls = 0
+
+        def namedWindow(self, title: str, flags: int) -> None:
+            pass
+
+        def imshow(self, title: str, img: np.ndarray) -> None:
+            self.shown_bgr.append(img.copy())
+
+        def waitKey(self, delay: int) -> int:
+            return self._keys.pop(0) if self._keys else -1
+
+        def getWindowProperty(self, title: str, prop: int) -> float:
+            self._vis_calls += 1
+            if self._close_after is not None and self._vis_calls >= self._close_after:
+                return 0.0                                         # simulates user clicking window close button
+            return 1.0
+
+        def destroyWindow(self, title: str) -> None:
+            self.destroyed += 1
+
+    # 3 distinct frames: red=10, red=110, red=210 on cam 0. Play 6 frames (space pause on frame 2, resume on frame 3, then wrap).
+    rgb_seq = np.zeros((3, 2, 32, 32, 3), dtype=np.uint8)
+    for t_i, val in enumerate((10, 110, 210)):
+        rgb_seq[t_i, 0, :, :, 0] = val                             # RGB red channel -> BGR channel 2
+
+    fake_cv2_q = _FakeCV2(keys=[-1, ord(" "), ord(" "), -1, -1, ord("q")])
+    n_shown = play_viewer(
+        rgb_seq, cameras=("agentview", "eye_in_hand"), control_hz=1000.0,
+        panel_size=64, cv2_mod=fake_cv2_q,
+    )
+    assert n_shown == 6 and fake_cv2_q.destroyed == 1
+    # Sample a pixel inside camera 0 panel (below HUD=24 + label=20 -> row 60, col 20): BGR channel 2 == RGB red!
+    reds = [int(frame[60, 20, 2]) for frame in fake_cv2_q.shown_bgr]
+    # Frame 0 (10) -> Frame 1 (110, Space pauses -> stays at 1) -> Frame 1 (110, Space resumes -> advances to 2)
+    # -> Frame 2 (210) -> wraps to Frame 0 (10) -> Frame 1 (110, 'q' quits).
+    assert reds == [10, 110, 110, 210, 10, 110]
+    assert int(fake_cv2_q.shown_bgr[0][60, 20, 0]) == 0            # BGR channel 0 (blue) is 0, proving RGB->BGR swap
+
+    # Closing via window 'X' button (WND_PROP_VISIBLE < 1) exits cleanly after looping past T=3.
+    fake_cv2_x = _FakeCV2(keys=[-1] * 10, close_after_visible_checks=5)
+    assert play_viewer(rgb_seq, cameras=("agentview", "eye_in_hand"), control_hz=1000.0,
+                       panel_size=64, cv2_mod=fake_cv2_x) == 5
+
+    # 3. replay_episode streams upright frames to on_step and aborts cleanly + closes env when on_step returns False.
+    task = discover_task_files(fake_libero, ["libero_spatial"])[0]
+    ep = read_demo(task.path, "demo_0")
+    closed = [False]
+
+    class _FakeOffScreenEnv:
+        def __init__(self, **kwargs):
+            self.step_count = 0
+
+        def _obs(self) -> dict[str, np.ndarray]:
+            img = np.zeros((32, 32, 3), dtype=np.uint8)
+            img[-4:, :4, :] = [255, 0, 0]                          # OpenGL bottom-left red -> flips to top-left
+            return {
+                "agentview_image": img,
+                "robot0_eye_in_hand_image": img,
+                "robot0_eef_pos": np.zeros((3,), dtype=np.float32),
+            }
+
+        def reset(self):
+            return self._obs()
+
+        def set_init_state(self, state):
+            return self._obs()
+
+        def step(self, action):
+            self.step_count += 1
+            return self._obs(), 0.0, False, {}
+
+        def check_success(self):
+            return False
+
+        def close(self):
+            closed[0] = True
+
+    fake_task = types.SimpleNamespace(bddl_file=f"{ep.meta.task}.bddl", name=ep.meta.task,
+                                      language=ep.meta.prompt, problem_folder="libero_spatial")
+    fake_suite = types.SimpleNamespace(get_num_tasks=lambda: 1, get_task=lambda i: fake_task)
+    fake_bench = types.SimpleNamespace(get_benchmark_dict=lambda: {"libero_spatial": lambda: fake_suite})
+    fake_pkg = types.ModuleType("libero")
+    fake_sub = types.ModuleType("libero.libero")
+    fake_sub.benchmark = fake_bench
+    fake_sub.get_libero_path = lambda _k: "/tmp"
+    fake_envs = types.ModuleType("libero.libero.envs")
+    fake_envs.OffScreenRenderEnv = _FakeOffScreenEnv
+    monkeypatch.setitem(sys.modules, "libero", fake_pkg)
+    monkeypatch.setitem(sys.modules, "libero.libero", fake_sub)
+    monkeypatch.setitem(sys.modules, "libero.libero.envs", fake_envs)
+
+    seen_steps: list[int] = []
+
+    def _abort_after_3(step_idx: int, frame: np.ndarray) -> bool:
+        assert frame.shape == (2, 32, 32, 3) and tuple(frame[0, 0, 0]) == (255, 0, 0)  # upright top-left red!
+        seen_steps.append(step_idx)
+        return len(seen_steps) < 3                                 # abort on 3rd streamed frame
+
+    res = replay_episode(ep, on_step=_abort_after_3)
+    assert res.aborted is True and closed[0] is True and seen_steps == [0, 1, 2]
+    assert res.rgb is not None and res.rgb.shape == (3, 2, 32, 32, 3)
+
+    # 4. CLI --mujoco --viewer streams live replay then loops until 'q' (via injected fake cv2).
+    fake_cv2_cli = _FakeCV2(keys=[-1] * 30 + [ord("q")])
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2_cli)
+    inspect_cli_main([
+        "--root", str(fake_libero), "--suite", "libero_spatial",
+        "--task-index", "0", "--demo", "0", "--mujoco", "--viewer", "--viewer-size", "64",
+    ])
+    # 24 streamed replay frames + >= 7 looped playback frames until 'q' quits cleanly.
+    assert len(fake_cv2_cli.shown_bgr) > 24 and fake_cv2_cli.destroyed == 1
 
 
 # ------------------------------------------------- offline cache & datasets
