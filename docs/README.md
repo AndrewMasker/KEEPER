@@ -7,7 +7,7 @@ Codebase guides, CLI recipes, design documents, and contributor conventions for 
 | File | What it holds |
 | --- | --- |
 | [general_architecture.md](general_architecture.md) | End-to-end walkthrough of everything implemented today: data/cache/inspect pipeline, SmolVLM internals, schemas, registry, checkpoints, units, and offline CPU tests |
-| [cli_guide.md](cli_guide.md) | Practical CLI recipes for downloading LIBERO HDF5 suites, inspecting/replaying demos in MuJoCo, smoke-testing SmolVLM, building token caches, and moving an external SSD across machines |
+| [cli_guide.md](cli_guide.md) | Practical CLI recipes for downloading datasets (`--dataset libero`), inspecting/replaying episodes, smoke-testing SmolVLM, building namespaced token caches with train-only `stats.json`, and moving an external SSD across machines |
 | [configs.md](configs.md) | How `torch`-free dataclasses, Hydra's `ConfigStore`, strict `from_config` validation, and portable SSD path resolution work |
 | [performance.md](performance.md) | Runtime speedups (`keeper/perf.py`), `bf16`/`tf32`/`fp32` precision invariants, `mark_cudagraph_step`, and cross-device fused optimizer resume |
 | [style.md](style.md) | Code, comments, docstrings, configs, tests, Markdown, and git conventions |

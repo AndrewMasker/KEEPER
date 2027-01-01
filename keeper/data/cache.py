@@ -1,41 +1,43 @@
-"""Offline SmolVLM-256M visual token caching and dataset stats builder for LIBERO.
+"""Dataset-agnostic offline SmolVLM-256M visual token caching and train-split stats builder.
 
-Separate from downloading (keeper/download.py) and inspection
-(keeper/data/inspect.py): runs frozen ``SmolVLM(load_vision=True,
-load_text=False)`` over local LIBERO HDF5 demos and writes:
+Operates strictly through the ``EpisodeSource`` protocol (never imports
+``keeper.data.sources.*`` directly): runs frozen
+``SmolVLM(load_vision=True, load_text=False)`` over any dataset plugin and
+writes:
 
-1. One resumable per-task HDF5 token cache under ``<out>/<suite>/<task>_tokens.h5``::
+1. Resumable per-task HDF5 token caches under
+   ``<out>/<source>/<subset>/<task>_tokens.h5`` (via ``EpisodeMeta.cache_rel_path``)::
 
+       attrs["source"]           dataset plugin name, e.g. "libero"
        attrs["model_id"]         "HuggingFaceTB/SmolVLM-256M-Instruct"
        attrs["cache_stride"]     1 (default; every env frame cached)
-       attrs["flip_vertical"]    True (upright, un-mirrored frames)
-       attrs["source_rel_path"]  POSIX relative path "<suite>/<task>_demo.hdf5"
-       data/demo_0/
-         agentview_tokens        (T_cached, 64, 576) float16 raw projector scale
-         eye_in_hand_tokens      (T_cached, 64, 576) float16 raw projector scale
+       attrs["source_rel_path"]  POSIX relative path under data root
+       attrs["cameras"]          comma-separated logical camera names
+       data/<episode_id>/
+         <cam>_tokens            (T_cached, n_patches, d_vlm) float16 raw projector scale
 
-2. Portable UTF-8 ``<out>/stats.json`` containing exact action ``q01``/``q99``
-   quantiles, per-field proprioception mean/std across all 4 standard fields
-   (``ee_pos``, ``ee_ori``, ``gripper_states``, ``joint_states``), and
-   streaming float64 per-channel ``(vlm_mean, vlm_std)`` across all cached
-   visual tokens.
+2. Portable UTF-8 ``stats.json`` (written strictly over ``stats_episodes`` so
+   held-out validation suites/episodes never contaminate normalization stats).
 
 No host-specific absolute paths are written inside the cache or ``stats.json``,
 so an external SSD cache moves cleanly across Linux, macOS, and Windows.
 
 Examples::
 
-    # Cache tokens and compute stats.json for libero_spatial:
-    uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites libero_spatial
+    # Cache all LIBERO suites once without writing mixed stats.json:
+    uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites all --no-stats
 
-    # Compute action & proprio stats.json only (no SmolVLM forward passes):
+    # Compute train-only stats.json for Stage-1 LIBERO-90 (reuses cached tokens, zero GPU encode):
     uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites libero_90 --stats-only
+
+    # Or cache + write train-only stats in one command:
+    uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites all --stats-suites libero_90
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,31 +45,22 @@ import h5py
 import numpy as np
 import torch
 
-from keeper.data.config import (
-    CAMERA_HDF5_KEYS,
-    DEFAULT_CAMERAS,
-    DEFAULT_PROPRIO_KEYS,
-    ENV_CACHE_DIR,
-    ENV_DATA_ROOT,
-    LIBERO_SUITES,
-    resolve_data_path,
-)
-from keeper.data.datasets import cache_file_for_task
-from keeper.data.libero import TaskFileInfo, discover_task_files, list_demo_keys, orient_libero_frame
-from keeper.data.stats import LiberoStats, RunningChannelStats, compute_action_proprio_stats
-from keeper.download import expand_suite_names
+from keeper.data.base import EpisodeMeta, EpisodeSource, cache_file_for_episode
+from keeper.data.config import ENV_CACHE_DIR, resolve_data_path
+from keeper.data.stats import DatasetStats, compute_action_proprio_stats, compute_vlm_token_stats
 from keeper.encoders.config import SMOLVLM_MODEL_ID, SmolVLMConfig
 from keeper.progress import Progress, log
+from keeper.registry import get_data_source_hook
 
 
 def _cache_is_valid(
     cache_path: Path,
     *,
-    expected_demos: list[str],
+    expected_episodes: Sequence[str],
     cameras: Sequence[str],
     cache_stride: int,
     model_id: str,
-    flip_vertical: bool,
+    extra_attrs: Mapping[str, Any],
 ) -> bool:
     """True if ``cache_path`` already holds a complete cache matching the requested settings."""
     if not cache_path.is_file():
@@ -78,227 +71,282 @@ def _cache_is_valid(
                 return False
             if str(cf.attrs.get("model_id", "")) != model_id:
                 return False
-            if bool(cf.attrs.get("flip_vertical", False)) != flip_vertical:
-                return False
+            for k, v in extra_attrs.items():
+                if k not in cf.attrs:
+                    return False
+                if isinstance(v, bool):
+                    if bool(cf.attrs[k]) != v:
+                        return False
+                elif cf.attrs[k] != v:
+                    return False
             if "data" not in cf:
                 return False
             data_grp = cf["data"]
-            for dk in expected_demos:
-                if dk not in data_grp:
+            for eid in expected_episodes:
+                if eid not in data_grp:
                     return False
                 for cam in cameras:
-                    if f"{cam}_tokens" not in data_grp[dk]:
+                    if f"{cam}_tokens" not in data_grp[eid]:
                         return False
         return True
     except OSError:                                               # corrupt / unreadable HDF5 -> rebuild
         return False
 
 
-def _encode_task_file(
-    info: TaskFileInfo,
+def _encode_group(
+    source: EpisodeSource,
+    episodes: Sequence[EpisodeMeta],
     cache_path: Path,
     *,
     encoder: Any,
     cameras: Sequence[str],
     cache_stride: int,
-    flip_vertical: bool,
     batch_size: int,
-    max_demos_per_task: int | None,
+    extra_attrs: Mapping[str, Any],
 ) -> None:
-    """Encode every demo in ``info.path`` and atomically write ``cache_path`` (float16 raw tokens)."""
+    """Encode every episode mapped to ``cache_path`` and atomically commit ``float16`` raw tokens."""
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache_path.with_name(cache_path.name + ".tmp")
 
-    with h5py.File(info.path, "r") as src, h5py.File(tmp, "w") as dst:
+    sample = episodes[0]
+    with h5py.File(tmp, "w") as dst:
+        dst.attrs["source"] = sample.source
         dst.attrs["model_id"] = str(encoder.model_id)
         dst.attrs["cache_stride"] = int(cache_stride)
-        dst.attrs["flip_vertical"] = bool(flip_vertical)
-        dst.attrs["source_rel_path"] = info.rel_path              # POSIX relative path for cross-OS SSD portability
+        dst.attrs["source_rel_path"] = sample.source_rel_path     # POSIX relative path for cross-OS SSD portability
         dst.attrs["cameras"] = ",".join(cameras)
+        for k, v in extra_attrs.items():
+            dst.attrs[k] = v
         data_grp = dst.create_group("data")
 
-        demos = list_demo_keys(src)
-        if max_demos_per_task is not None:
-            demos = demos[:max_demos_per_task]
-
-        for dk in demos:
-            obs_grp = src["data"][dk]["obs"]
-            d_dst = data_grp.create_group(dk)
-            for cam in cameras:
-                h5_key = CAMERA_HDF5_KEYS[cam]
-                if h5_key not in obs_grp:
-                    raise KeyError(f"{info.path}/{dk}: missing camera {h5_key!r}")
-                raw = np.asarray(obs_grp[h5_key][::cache_stride], dtype=np.uint8)  # (T_c, H, W, 3)
-                raw = orient_libero_frame(raw, flip_vertical=flip_vertical)
-                # (T_c, H, W, 3) -> (T_c, 3, H, W) uint8 and encode in mini-batches.
-                chw = torch.from_numpy(np.ascontiguousarray(np.transpose(raw, (0, 3, 1, 2))))
+        for ep in episodes:
+            d_dst = data_grp.create_group(ep.episode_id)
+            indices = np.arange(0, ep.length, cache_stride, dtype=np.int64)
+            rgb = source.read_rgb(ep, cameras, indices)           # (T_c, n_cam, H, W, 3) uint8 upright
+            for cam_idx, cam in enumerate(cameras):
+                chw = torch.from_numpy(np.ascontiguousarray(np.transpose(rgb[:, cam_idx], (0, 3, 1, 2))))
                 chunks: list[np.ndarray] = []
                 for start in range(0, chw.shape[0], batch_size):
-                    toks = encoder.encode_images(chw[start : start + batch_size])  # (b, 64, 576) raw projector scale
+                    toks = encoder.encode_images(chw[start : start + batch_size])  # (b, n_patches, d_vlm) raw scale
                     chunks.append(toks.detach().cpu().to(dtype=torch.float16).numpy())
-                packed = np.concatenate(chunks, axis=0)                            # (T_c, 64, 576) float16
+                packed = np.concatenate(chunks, axis=0)                            # (T_c, n_patches, d_vlm) float16
                 d_dst.create_dataset(f"{cam}_tokens", data=packed, dtype=np.float16)
 
     tmp.replace(cache_path)                                       # atomic commit on local disk or external SSD
 
 
-def _accumulate_vlm_stats(
-    task_files: Sequence[TaskFileInfo],
-    cache_root: Path,
-    *,
-    cameras: Sequence[str],
-    max_demos_per_task: int | None,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Stream float64 per-channel ``(vlm_mean, vlm_std, n_tokens)`` across all cached task files."""
-    acc: RunningChannelStats | None = None
-    for info in task_files:
-        cache_path = cache_file_for_task(cache_root, info.suite, info.task)
-        with h5py.File(cache_path, "r") as cf:
-            demos = list_demo_keys(cf)
-            if max_demos_per_task is not None:
-                demos = demos[:max_demos_per_task]
-            for dk in demos:
-                dgrp = cf["data"][dk]
-                for cam in cameras:
-                    arr = np.asarray(dgrp[f"{cam}_tokens"][()], dtype=np.float32)  # (T_c, 64, 576)
-                    if acc is None:
-                        acc = RunningChannelStats(arr.shape[-1])
-                    acc.update(arr)
-    if acc is None:
-        raise ValueError("no cached visual tokens found to compute VLM stats")
-    mean, std = acc.finalize()
-    return mean, std, acc.count
-
-
-def build_token_cache(
-    root: str | Path,
+def cache_tokens(
+    source: EpisodeSource,
+    episodes: Sequence[EpisodeMeta],
     out_dir: str | Path,
-    suites: Sequence[str],
     *,
-    cameras: Sequence[str] = DEFAULT_CAMERAS,
+    cameras: Sequence[str] | None = None,
     cache_stride: int = 1,
-    flip_vertical: bool = True,
     batch_size: int = 64,
     model_id: str = SMOLVLM_MODEL_ID,
     device: str | torch.device = "auto",
-    max_tasks: int | None = None,
-    max_demos_per_task: int | None = None,
     overwrite: bool = False,
-    stats_only: bool = False,
     encoder: Any | None = None,
-) -> LiberoStats:
-    """Cache SmolVLM visual tokens per task (unless ``stats_only``) and write ``<out_dir>/stats.json``."""
+) -> tuple[int, int]:
+    """Encode ``episodes`` from any ``EpisodeSource`` into resumable per-task HDF5 token caches.
+
+    Returns ``(encoded_files, skipped_files)``.
+    """
     if cache_stride < 1:
         raise ValueError(f"cache_stride must be >= 1; got {cache_stride}")
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1; got {batch_size}")
+    if not episodes:
+        raise ValueError("episodes must be non-empty")
 
-    resolved_suites = expand_suite_names(suites)
-    root_path = Path(root)
+    active_cameras = list(source.cfg.cameras) if cameras is None else list(cameras)
     cache_root = Path(out_dir)
     cache_root.mkdir(parents=True, exist_ok=True)
-    task_files = discover_task_files(root_path, resolved_suites, max_tasks=max_tasks)
-    log(f"[cache] {len(task_files)} task files across {resolved_suites} (stride={cache_stride}) -> {cache_root}")
+    extra_attrs = source.cache_attrs() if hasattr(source, "cache_attrs") else {}
 
-    # Always compute exact action quantiles + per-field proprio stats for all 4 standard fields.
-    stats = compute_action_proprio_stats(
-        task_files,
-        proprio_keys=DEFAULT_PROPRIO_KEYS,
-        max_demos_per_task=max_demos_per_task,
-    )
+    # Group episodes by portable cache_rel_path (one HDF5 per task).
+    groups: dict[Path, list[EpisodeMeta]] = {}
+    for ep in episodes:
+        groups.setdefault(cache_file_for_episode(cache_root, ep), []).append(ep)
+
+    if encoder is None:                                           # lazy SmolVLM load: vision_model + connector only (~93M)
+        from keeper.encoders.smolvlm import SmolVLM
+
+        dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
+        log(f"[cache] loading frozen vision encoder {model_id} on {dev}")
+        encoder = SmolVLM(SmolVLMConfig(model_id=model_id, load_vision=True, load_text=False)).to(dev)
+    active_model_id = str(encoder.model_id)
+
+    bar = Progress("[cache]", total=max(len(groups), 1), unit="task")
+    encoded_count, skipped_count = 0, 0
+    for idx, (cache_path, ep_list) in enumerate(groups.items(), start=1):
+        ep_ids = [ep.episode_id for ep in ep_list]
+        if not overwrite and _cache_is_valid(
+            cache_path,
+            expected_episodes=ep_ids,
+            cameras=active_cameras,
+            cache_stride=cache_stride,
+            model_id=active_model_id,
+            extra_attrs=extra_attrs,
+        ):
+            skipped_count += 1
+            status = "skipped"
+        else:
+            _encode_group(
+                source,
+                ep_list,
+                cache_path,
+                encoder=encoder,
+                cameras=active_cameras,
+                cache_stride=cache_stride,
+                batch_size=batch_size,
+                extra_attrs=extra_attrs,
+            )
+            encoded_count += 1
+            status = "encoded"
+        sample = ep_list[0]
+        bar.update(idx, f"{idx}/{len(groups)} {sample.source}/{sample.subset}/{sample.task} ({status})")
+    bar.finish(f"{encoded_count} encoded, {skipped_count} skipped")
+    return encoded_count, skipped_count
+
+
+def build_token_cache(
+    source: EpisodeSource,
+    out_dir: str | Path,
+    *,
+    episodes: Sequence[EpisodeMeta] | None = None,
+    stats_episodes: Sequence[EpisodeMeta] | None = None,
+    cameras: Sequence[str] | None = None,
+    cache_stride: int = 1,
+    batch_size: int = 64,
+    model_id: str = SMOLVLM_MODEL_ID,
+    device: str | torch.device = "auto",
+    overwrite: bool = False,
+    stats_only: bool = False,
+    write_stats: bool = True,
+    stats_out: str | Path | None = None,
+    encoder: Any | None = None,
+) -> DatasetStats | None:
+    """Cache SmolVLM visual tokens (unless ``stats_only``) and optionally write train-scoped ``stats.json``.
+
+    Separating ``episodes`` (which trajectories get cached) from
+    ``stats_episodes`` (which trajectories fit ``stats.json``) lets you cache
+    all suites once while fitting normalization stats strictly on training
+    splits. When ``stats_only=True``, if cached token files already exist for
+    ``stats_episodes`` under ``out_dir``, their ``(vlm_mean, vlm_std)`` are
+    streamed automatically without running SmolVLM.
+    """
+    cache_root = Path(out_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    active_cameras = list(source.cfg.cameras) if cameras is None else list(cameras)
+    target_episodes = list(source.discover_episodes()) if episodes is None else list(episodes)
+    if not target_episodes:
+        raise ValueError("no episodes discovered for caching")
+
+    subsets_summary = sorted({f"{ep.source}/{ep.subset}" for ep in target_episodes})
+    log(f"[cache] {len(target_episodes)} episodes across {subsets_summary} (stride={cache_stride}) -> {cache_root}")
 
     if not stats_only:
-        if encoder is None:                                       # lazy SmolVLM load: vision_model + connector only (~93M)
-            from keeper.encoders.smolvlm import SmolVLM
-
-            dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
-            log(f"[cache] loading frozen vision encoder {model_id} on {dev}")
-            encoder = SmolVLM(SmolVLMConfig(model_id=model_id, load_vision=True, load_text=False)).to(dev)
-        active_model_id = str(encoder.model_id)
-
-        bar = Progress("[cache]", total=max(len(task_files), 1), unit="task")
-        encoded_count, skipped_count = 0, 0
-        for idx, info in enumerate(task_files, start=1):
-            cache_path = cache_file_for_task(cache_root, info.suite, info.task)
-            with h5py.File(info.path, "r") as src:
-                demos = list_demo_keys(src)
-                if max_demos_per_task is not None:
-                    demos = demos[:max_demos_per_task]
-            if not overwrite and _cache_is_valid(
-                cache_path,
-                expected_demos=demos,
-                cameras=cameras,
-                cache_stride=cache_stride,
-                model_id=active_model_id,
-                flip_vertical=flip_vertical,
-            ):
-                skipped_count += 1
-                status = "skipped"
-            else:
-                _encode_task_file(
-                    info,
-                    cache_path,
-                    encoder=encoder,
-                    cameras=cameras,
-                    cache_stride=cache_stride,
-                    flip_vertical=flip_vertical,
-                    batch_size=batch_size,
-                    max_demos_per_task=max_demos_per_task,
-                )
-                encoded_count += 1
-                status = "encoded"
-            bar.update(idx, f"{idx}/{len(task_files)} {info.suite}/{info.task} ({status})")
-        bar.finish(f"{encoded_count} encoded, {skipped_count} skipped")
-
-        vlm_mean, vlm_std, n_tokens = _accumulate_vlm_stats(
-            task_files,
+        cache_tokens(
+            source,
+            target_episodes,
             cache_root,
-            cameras=cameras,
-            max_demos_per_task=max_demos_per_task,
+            cameras=active_cameras,
+            cache_stride=cache_stride,
+            batch_size=batch_size,
+            model_id=model_id,
+            device=device,
+            overwrite=overwrite,
+            encoder=encoder,
         )
+
+    if not write_stats:
+        return None
+
+    fit_episodes = target_episodes if stats_episodes is None else list(stats_episodes)
+    stats = compute_action_proprio_stats(source, fit_episodes, proprio_keys=source.all_proprio_keys)
+
+    # Stream VLM stats whenever cached files exist for every episode in fit_episodes.
+    caches_present = all(cache_file_for_episode(cache_root, ep).is_file() for ep in fit_episodes)
+    if caches_present:
+        vlm_mean, vlm_std, n_tokens = compute_vlm_token_stats(fit_episodes, cache_root, cameras=active_cameras)
         stats.vlm_mean = vlm_mean
         stats.vlm_std = vlm_std
         stats.n_vlm_tokens = n_tokens
 
-    stats_path = stats.save(cache_root / "stats.json")
-    log(f"[cache] wrote portable stats -> {stats_path} (action_frames={stats.n_action_frames:,}, vlm_tokens={stats.n_vlm_tokens:,})")
+    dest = Path(stats_out) if stats_out is not None else cache_root / "stats.json"
+    saved = stats.save(dest)
+    log(f"[cache] wrote portable stats -> {saved} "
+        f"(subsets={stats.subsets}, action_frames={stats.n_action_frames:,}, vlm_tokens={stats.n_vlm_tokens:,})")
     return stats
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """CLI entry point for ``python -m keeper.data.cache``."""
-    parser = argparse.ArgumentParser(description="Build offline SmolVLM-256M token cache and stats.json for LIBERO.")
-    parser.add_argument("--root", default=None, help=f"LIBERO HDF5 root (defaults to ${ENV_DATA_ROOT} or data/libero).")
+    """CLI entry point for ``python -m keeper.data.cache`` (dataset-agnostic via ``--dataset``)."""
+    parser = argparse.ArgumentParser(description="Build offline SmolVLM-256M visual token cache and portable stats.json.")
+    parser.add_argument("--dataset", default="libero", help="Dataset source plugin under keeper/data/sources/ (default: libero).")
+    parser.add_argument("--root", default=None, help="Dataset root directory (defaults to $KEEPER_DATA_ROOT or source default).")
     parser.add_argument("--out", default=None, help=f"Cache output directory (defaults to ${ENV_CACHE_DIR} or data/cache/smolvlm256m).")
-    parser.add_argument("--suites", nargs="+", default=["libero_90"], choices=LIBERO_SUITES + ("target", "all"),
-                        help="LIBERO suite(s) to cache.")
+    parser.add_argument("--subsets", "--suites", dest="subsets", nargs="+", default=None,
+                        help="Subset(s)/suite(s) to cache (e.g. libero_90, target, all).")
+    parser.add_argument("--stats-subsets", "--stats-suites", dest="stats_subsets", nargs="+", default=None,
+                        help="Optional training-only subset(s) to fit stats.json on (defaults to --subsets).")
+    parser.add_argument("--stats-out", default=None, help="Optional custom output path for stats.json (defaults to <out>/stats.json).")
+    parser.add_argument("--no-stats", action="store_true", help="Cache visual tokens only without writing stats.json.")
+    parser.add_argument("--stats-only", action="store_true", help="Compute stats.json only (reuses existing cached tokens if present).")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride for cached tokens (default 1 = every frame).")
     parser.add_argument("--batch-size", type=int, default=64, help="Images per SmolVLM vision batch.")
     parser.add_argument("--model-id", default=SMOLVLM_MODEL_ID, help="HuggingFace SmolVLM model ID.")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"), help="Target device.")
-    parser.add_argument("--max-tasks", type=int, default=None, help="Cap tasks per suite (smoke tests).")
-    parser.add_argument("--max-demos", type=int, default=None, help="Cap demos per task (smoke tests).")
+    parser.add_argument("--max-tasks", type=int, default=None, help="Cap tasks per subset (smoke tests).")
+    parser.add_argument("--max-episodes", "--max-demos", dest="max_episodes", type=int, default=None,
+                        help="Cap episodes per task (smoke tests).")
     parser.add_argument("--overwrite", action="store_true", help="Re-encode tasks even if a valid cache already exists.")
-    parser.add_argument("--stats-only", action="store_true", help="Compute action/proprio stats.json only without encoding images.")
-    parser.add_argument("--no-flip", action="store_true", help="Disable vertical flip (raw OpenGL orientation).")
+    parser.add_argument("--no-flip", action="store_true", help="Disable source vertical flip (for sources that support it).")
     args = parser.parse_args(argv)
 
-    root = resolve_data_path(args.root, ENV_DATA_ROOT, "data/libero")
-    out_dir = resolve_data_path(args.out, ENV_CACHE_DIR, "data/cache/smolvlm256m")
-    build_token_cache(
-        root=root,
-        out_dir=out_dir,
-        suites=args.suites,
-        cache_stride=args.stride,
-        flip_vertical=not args.no_flip,
-        batch_size=args.batch_size,
-        model_id=args.model_id,
-        device=args.device,
+    if args.no_stats and args.stats_only:
+        raise SystemExit("--no-stats and --stats-only cannot be combined")
+
+    build_cli = get_data_source_hook(args.dataset, "build_cli_source")
+    source = build_cli(
+        root=args.root,
+        subsets=args.subsets,
         max_tasks=args.max_tasks,
-        max_demos_per_task=args.max_demos,
-        overwrite=args.overwrite,
-        stats_only=args.stats_only,
+        max_episodes_per_task=args.max_episodes,
+        flip_vertical=not args.no_flip,
     )
+    stats_episodes: list[EpisodeMeta] | None = None
+    stats_source: EpisodeSource | None = None
+    try:
+        if args.stats_subsets is not None:
+            stats_source = build_cli(
+                root=args.root,
+                subsets=args.stats_subsets,
+                max_tasks=args.max_tasks,
+                max_episodes_per_task=args.max_episodes,
+                flip_vertical=not args.no_flip,
+            )
+            stats_episodes = stats_source.discover_episodes()
+
+        out_dir = resolve_data_path(args.out, ENV_CACHE_DIR, "data/cache/smolvlm256m")
+        build_token_cache(
+            source,
+            out_dir=out_dir,
+            stats_episodes=stats_episodes,
+            cache_stride=args.stride,
+            batch_size=args.batch_size,
+            model_id=args.model_id,
+            device=args.device,
+            overwrite=args.overwrite,
+            stats_only=args.stats_only,
+            write_stats=not args.no_stats,
+            stats_out=args.stats_out,
+        )
+    finally:
+        source.close()
+        if stats_source is not None:
+            stats_source.close()
 
 
 if __name__ == "__main__":  # run as `uv run python -m keeper.data.cache --suites libero_spatial`
