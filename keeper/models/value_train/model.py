@@ -113,10 +113,19 @@ class ValueTrainModel(nn.Module):
             _freeze_module(world_model)
         self.world_model: WorldModel = world_model
 
+        enc_injected = encoder is not None
         if encoder is None:
             encoder = build_encoder(cfg.encoder)
         _freeze_module(encoder)                                   # type: ignore[arg-type]
         self.encoder: VLMEncoder = encoder
+        # Share the single VLM encoder with the frozen WM when vision is loaded (supports uncached RGB training).
+        enc_has_vision = (
+            bool(getattr(getattr(encoder, "cfg", None), "load_vision", True))
+            if enc_injected
+            else bool(cfg.encoder.get("load_vision", False))
+        )
+        if self.world_model.encoder is None and enc_has_vision:
+            self.world_model.encoder = self.encoder
 
         self.value: ValueHead = build_value(cfg.value) if value is None else value
 

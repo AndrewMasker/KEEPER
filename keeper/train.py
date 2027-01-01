@@ -32,13 +32,13 @@ from typing import Any
 
 import hydra
 import numpy as np
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 
 from keeper.config.schema import LR_SCHEDULES, TrainSettings, register_schemas
 from keeper.data.datasets import build_datasets, compute_train_stats
-from keeper.data.stats import DatasetStats
+from keeper.data.stats import DatasetStats, RunningChannelStats
 from keeper.perf import apply_perf, format_perf, resolve_perf
 from keeper.progress import fmt_rate, fmt_time, log
 from keeper.registry import build_model
@@ -222,7 +222,11 @@ def evaluate_loader(
 
 
 def _resolve_train_stats(cfg: DictConfig, t: TrainSettings, run_dir: Path) -> DatasetStats:
-    """Resolve frozen normalization stats: explicit path > Stage-1 ``wm_run/stats.json`` > train-only fit."""
+    """Resolve frozen normalization stats: resume run > explicit path > Stage-1 ``wm_run`` > cache > train-only fit."""
+    if t.resume and (run_dir / "stats.json").is_file():
+        stats = DatasetStats.load(run_dir / "stats.json")
+        log(f"[train] reusing resumed run stats from {run_dir / 'stats.json'}")
+        return stats
     if t.stats_path:
         stats = DatasetStats.load(t.stats_path)
         log(f"[train] loaded stats from {t.stats_path}")
@@ -247,6 +251,70 @@ def _resolve_train_stats(cfg: DictConfig, t: TrainSettings, run_dir: Path) -> Da
     return compute_train_stats(data_dict)
 
 
+def _data_uses_raw_rgb(data_cfg: Any) -> bool:
+    """True if ``data_cfg`` (or any source in a mixture) reads raw RGB frames (``use_cache=False``)."""
+    d = OmegaConf.to_container(data_cfg, resolve=True) if isinstance(data_cfg, DictConfig) else data_cfg
+    if not isinstance(d, dict):
+        return False
+    if d.get("name") == "mixture":
+        for entry in d.get("train") or []:
+            src = entry.get("source") if isinstance(entry, dict) else None
+            if isinstance(src, dict) and not src.get("use_cache", False):
+                return True
+        for src in (d.get("val") or {}).values():
+            if isinstance(src, dict) and not src.get("use_cache", False):
+                return True
+        return False
+    return not bool(d.get("use_cache", False))
+
+
+def _ensure_vision_encoder_if_uncached(cfg: DictConfig) -> None:
+    """Auto-enable vision encoding on ``cfg.model`` when ``cfg.data`` streams raw RGB frames."""
+    if not _data_uses_raw_rgb(cfg.data):
+        return
+    with open_dict(cfg):
+        if "load_encoder" in cfg.model and not bool(cfg.model.load_encoder):
+            cfg.model.load_encoder = True
+            log("[train] data.use_cache=False -> enabling model.load_encoder=True for on-the-fly VLM encoding")
+        elif "encoder" in cfg.model and cfg.model.encoder is not None and "load_vision" in cfg.model.encoder:
+            if not bool(cfg.model.encoder.load_vision):
+                cfg.model.encoder.load_vision = True
+                log("[train] data.use_cache=False -> enabling model.encoder.load_vision=True (shared with frozen WM)")
+
+
+@torch.inference_mode()
+def _estimate_online_vlm_stats(
+    train_ds: Dataset,
+    encoder: Any,
+    stats: DatasetStats,
+    device: torch.device,
+    amp: dict[str, Any],
+    *,
+    seed: int,
+    max_windows: int = 16,
+) -> DatasetStats:
+    """Estimate ``(vlm_mean, vlm_std)`` on a deterministic train-only subset when training uncached."""
+    n = min(len(train_ds), max_windows)
+    if n == 0:
+        return stats
+    gen = torch.Generator().manual_seed(derive_seed(seed, "online_vlm_stats"))
+    indices = torch.randperm(len(train_ds), generator=gen)[:n].tolist()
+    acc = RunningChannelStats(int(encoder.visual_dim))
+    for idx in indices:
+        sample = train_ds[idx]
+        vis = sample["obs"]["visual"]
+        if vis.ndim != 5:                                         # (T, n_cam, 3, H, W) raw RGB expected
+            return stats
+        flat = vis.flatten(0, 1).to(device, non_blocking=True)    # (T * n_cam, 3, H, W)
+        with torch.autocast(**amp):
+            tokens = encoder.encode_images(flat)                  # (T * n_cam, P, visual_dim)
+        acc.update(tokens.float())
+    stats.vlm_mean, stats.vlm_std = acc.finalize()
+    stats.n_vlm_tokens = acc.count
+    log(f"[train] estimated train-only VLM token stats online ({acc.count:,} tokens from {n} windows)")
+    return stats
+
+
 def train(cfg: DictConfig, *, model: torch.nn.Module | None = None, stats: DatasetStats | None = None) -> dict[str, float]:
     """Train ``cfg.model`` on ``cfg.data`` and return the last logged train/val metrics.
 
@@ -259,6 +327,9 @@ def train(cfg: DictConfig, *, model: torch.nn.Module | None = None, stats: Datas
     seed_everything(int(cfg.seed))
     device = pick_device(str(cfg.device))
     perf = resolve_perf(cfg.perf, device)
+
+    if model is None:
+        _ensure_vision_encoder_if_uncached(cfg)
 
     run_dir = Path(t.resume) if t.resume else output_dir()
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -287,6 +358,17 @@ def train(cfg: DictConfig, *, model: torch.nn.Module | None = None, stats: Datas
     )
     if len(train_ds) == 0:
         raise ValueError("training dataset yielded 0 windows (check window_len vs episode lengths)")
+
+    # Uncached Stage-1 training without a cache stats.json: estimate VLM channel scale on train windows only.
+    if (
+        stats.vlm_mean is None
+        and _data_uses_raw_rgb(cfg.data)
+        and getattr(model, "encoder", None) is not None
+        and hasattr(model, "set_stats")
+    ):
+        stats = _estimate_online_vlm_stats(train_ds, model.encoder, stats, device, perf.amp, seed=int(cfg.seed))
+        model.set_stats(stats)
+        stats.save(run_dir / "stats.json")
 
     n_params = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)

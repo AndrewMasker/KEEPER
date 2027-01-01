@@ -268,6 +268,8 @@ uv run python -m keeper.train \
   data.use_cache=true
 ```
 
+*Uncached on-the-fly training (`data.use_cache=false`):* Works across Stage 1 and Stage 2 without building a disk token cache. `keeper.train` automatically enables vision encoding (`model.load_encoder=true` in Stage 1; a single shared `model.encoder.load_vision=true` attached to the frozen WM in Stage 2 even if Stage 1 had no encoder) and estimates train-only `(vlm_mean, vlm_std)` online when absent from `stats.json`. Cached tokens (`use_cache=true`) remain much faster for full runs.
+
 ---
 
 ## 7. Evaluation & Stage-3 Online Rollout Collection (`keeper.eval`)

@@ -436,6 +436,155 @@ def test_full_stage1_stage2_planning_and_stage3_pipeline_offline_cpu(tmp_path, m
     _ = (MLPPolicy, MLPPolicyConfig, PolicyTrainConfig, VLMValueHead, VLMValueConfig, ValueTrainConfig)
 
 
+def test_uncached_stage1_and_stage2_shared_encoder_offline_cpu(tmp_path, monkeypatch):
+    """Uncached (use_cache=False) Stage-1 estimates VLM stats online, and Stage-2 shares ONE encoder with an encoderless WM."""
+    from keeper.data.stats import DatasetStats
+    from keeper.train import _ensure_vision_encoder_if_uncached
+
+    def _compose_train(overrides: list[str]):
+        with initialize_config_dir(config_dir=CONFIGS_DIR, version_base=None):
+            return compose(config_name="train", overrides=["device=cpu", *overrides])
+
+    torch.manual_seed(0)
+    data_root = make_fake_libero(
+        tmp_path / "libero",
+        suites={"libero_spatial": ["KITCHEN_SCENE1_pick_up_the_black_bowl_demo.hdf5"]},
+        demos_per_task=2,
+        n_steps=16,
+    )
+    fake_backbone = FakeSmolVLMBackbone()
+    fake_tok = FakeSmolVLMTokenizer()
+
+    # Auto-enable flags check for Stage 1 and Stage 2 when use_cache=False.
+    with initialize_config_dir(config_dir=CONFIGS_DIR, version_base=None):
+        c1 = compose(config_name="train", overrides=["data.use_cache=false", "model.load_encoder=false"])
+        _ensure_vision_encoder_if_uncached(c1)
+        assert c1.model.load_encoder is True
+
+        c2 = compose(config_name="train", overrides=["model=policy_train", "data.use_cache=false"])
+        assert c2.model.encoder.load_vision is False
+        _ensure_vision_encoder_if_uncached(c2)
+        assert c2.model.encoder.load_vision is True
+
+        c3 = compose(config_name="train", overrides=["model=value_train", "data.use_cache=false"])
+        assert c3.model.encoder.load_vision is False
+        _ensure_vision_encoder_if_uncached(c3)
+        assert c3.model.encoder.load_vision is True
+
+    # 1. Stage-1 WM trained uncached (no token cache on disk) estimates vlm_mean/vlm_std online.
+    wm_run = tmp_path / "runs" / "uncached_wm"
+    monkeypatch.setattr("keeper.train.output_dir", lambda: wm_run)
+    wm_cfg = _compose_train([
+        f"data.root={data_root}",
+        "data.suites=[libero_spatial]",
+        "data.val_suites=[]",
+        "data.frameskip=2",
+        "data.use_cache=false",
+        "model.load_encoder=false",
+        "model.n_K=4",
+        "model.d_K=16",
+        "model.visual_dim=16",
+        "model.n_image_tokens=16",
+        "model.frameskip=2",
+        "model.loss.window_len=4",
+        "model.loss.open_horizon=2",
+        "model.predictor.depth=1",
+        "model.predictor.n_heads=2",
+        "model.predictor.hidden_ratio=2.0",
+        "model.perception.d_obs=16",
+        "model.perception.n_heads=2",
+        "model.perception.n_glob=2",
+        "model.perception.d_pos=8",
+        "model.corrector.depth=1",
+        "model.corrector.n_heads=2",
+        "model.corrector.hidden_ratio=2.0",
+        "model.proprio_readout.d_prop=16",
+        "model.proprio_readout.n_heads=2",
+        "model.proprio_readout.hidden_ratio=2.0",
+        "model.decoder.d_dec=16",
+        "model.decoder.depth=1",
+        "model.decoder.n_heads=2",
+        "model.decoder.hidden_ratio=2.0",
+        "train.epochs=1",
+        "train.batch_size=2",
+        "train.max_steps=1",
+        "train.num_workers=0",
+        "train.log_every=1",
+    ])
+    vlm_vis = SmolVLM(SmolVLMConfig(load_vision=True, load_text=False), backbone=fake_backbone)
+    wm = WorldModel.from_config(OmegaConf.to_container(wm_cfg.model, resolve=True), encoder=vlm_vis)
+    train(wm_cfg, model=wm)
+
+    saved_stats = DatasetStats.load(wm_run / "stats.json")
+    assert saved_stats.vlm_mean is not None and saved_stats.vlm_mean.shape == (16,)
+    assert saved_stats.vlm_std is not None and saved_stats.vlm_std.shape == (16,)
+    assert saved_stats.action_q01.shape == (7,) and saved_stats.action_q99.shape == (7,)
+
+    # 2. Stage-2 PolicyTrainModel & ValueTrainModel on an encoderless WM (load_encoder=False) share ONE vision+text encoder!
+    vlm_both = SmolVLM(
+        SmolVLMConfig(text_layers=[2], load_vision=True, load_text=True, load_lm_head=False),
+        backbone=fake_backbone,
+        tokenizer=fake_tok,
+    )
+    pol_run = tmp_path / "runs" / "uncached_pol"
+    monkeypatch.setattr("keeper.train.output_dir", lambda: pol_run)
+    pol_cfg = _compose_train([
+        "model=policy_train",
+        "policy=mlp_policy",
+        f"model.wm_run={wm_run}",
+        "model.wm_checkpoint=last.pt",
+        "model.window_len=4",
+        "model.open_horizon=1",
+        "model.samples_per_window=2",
+        "policy.d_K=16",
+        "policy.text_dim=16",
+        "policy.d_hidden=32",
+        f"data.root={data_root}",
+        "data.suites=[libero_spatial]",
+        "data.val_suites=[]",
+        "data.frameskip=2",
+        "data.use_cache=false",
+        "train.epochs=1",
+        "train.batch_size=2",
+        "train.max_steps=1",
+        "train.num_workers=0",
+    ])
+    pol_model = PolicyTrainModel.from_config(OmegaConf.to_container(pol_cfg.model, resolve=True), encoder=vlm_both)
+    assert pol_model.world_model.encoder is pol_model.encoder       # shared single VLM instance, zero duplication
+    train(pol_cfg, model=pol_model)
+
+    val_run = tmp_path / "runs" / "uncached_val"
+    monkeypatch.setattr("keeper.train.output_dir", lambda: val_run)
+    val_cfg = _compose_train([
+        "model=value_train",
+        "value=vlm_value",
+        f"model.wm_run={wm_run}",
+        "model.wm_checkpoint=last.pt",
+        "model.window_len=4",
+        "model.open_horizon=1",
+        "model.samples_per_window=2",
+        "value.d_K=16",
+        "value.text_dim=16",
+        "value.d_V=16",
+        "value.n_q_V=4",
+        "value.n_heads=4",
+        "value.depth=1",
+        "value.n_bins=11",
+        f"data.root={data_root}",
+        "data.suites=[libero_spatial]",
+        "data.val_suites=[]",
+        "data.frameskip=2",
+        "data.use_cache=false",
+        "train.epochs=1",
+        "train.batch_size=2",
+        "train.max_steps=1",
+        "train.num_workers=0",
+    ])
+    val_model = ValueTrainModel.from_config(OmegaConf.to_container(val_cfg.model, resolve=True), encoder=vlm_both)
+    assert val_model.world_model.encoder is val_model.encoder       # shared single VLM instance, zero duplication
+    train(val_cfg, model=val_model)
+
+
 # ----------------------------------------------------------- package boundaries
 
 

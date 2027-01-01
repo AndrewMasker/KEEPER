@@ -73,11 +73,12 @@ def _freeze_module(mod: nn.Module) -> None:
 
 
 def _load_frozen_world_model(run_dir: str | Path, checkpoint: str) -> WorldModel:
-    """Load a Stage-1 ``WorldModel`` from ``run_dir`` (with its saved stats if present) and freeze it."""
+    """Load a Stage-1 ``WorldModel`` from ``run_dir`` without its own VLM copy and freeze it."""
     from keeper.runs import load_run
 
     run_path = Path(run_dir)
-    _cfg, wm = load_run(run_path, checkpoint=checkpoint, map_location="cpu")
+    # Never instantiate a duplicate VLM inside the frozen WM; callers share their single VLMEncoder if needed.
+    _cfg, wm = load_run(run_path, checkpoint=checkpoint, map_location="cpu", overrides=["model.load_encoder=false"])
     stats_path = run_path / "stats.json"
     if stats_path.is_file() and hasattr(wm, "set_stats"):
         wm.set_stats(DatasetStats.load(stats_path))
@@ -142,10 +143,19 @@ class PolicyTrainModel(nn.Module):
             _freeze_module(world_model)
         self.world_model: WorldModel = world_model
 
+        enc_injected = encoder is not None
         if encoder is None:
             encoder = build_encoder(cfg.encoder)
         _freeze_module(encoder)                                   # type: ignore[arg-type]
         self.encoder: VLMEncoder = encoder
+        # Share the single VLM encoder with the frozen WM when vision is loaded (supports uncached RGB training).
+        enc_has_vision = (
+            bool(getattr(getattr(encoder, "cfg", None), "load_vision", True))
+            if enc_injected
+            else bool(cfg.encoder.get("load_vision", False))
+        )
+        if self.world_model.encoder is None and enc_has_vision:
+            self.world_model.encoder = self.encoder
 
         if value_head is None and cfg.value_run:
             value_head = _load_frozen_value_head(cfg.value_run, cfg.value_checkpoint)
