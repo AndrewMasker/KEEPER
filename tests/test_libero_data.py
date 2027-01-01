@@ -372,9 +372,13 @@ def test_multi_camera_viewer_loops_handles_controls_and_streams_replay(fake_libe
         WINDOW_AUTOSIZE = 1
         WND_PROP_VISIBLE = 2
 
-        def __init__(self, keys: list[int], close_after_visible_checks: int | None = None):
+        class error(Exception):
+            pass
+
+        def __init__(self, keys: list[int], close_after_visible_checks: int | None = None, raise_on_close: bool = False):
             self._keys = list(keys)
             self._close_after = close_after_visible_checks
+            self._raise_on_close = raise_on_close
             self.shown_bgr: list[np.ndarray] = []
             self.destroyed = 0
             self._vis_calls = 0
@@ -391,6 +395,8 @@ def test_multi_camera_viewer_loops_handles_controls_and_streams_replay(fake_libe
         def getWindowProperty(self, title: str, prop: int) -> float:
             self._vis_calls += 1
             if self._close_after is not None and self._vis_calls >= self._close_after:
+                if self._raise_on_close:
+                    raise self.error("NULL guiReceiver (please create a window)")
                 return 0.0                                         # simulates user clicking window close button
             return 1.0
 
@@ -415,10 +421,13 @@ def test_multi_camera_viewer_loops_handles_controls_and_streams_replay(fake_libe
     assert reds == [10, 110, 110, 210, 10, 110]
     assert int(fake_cv2_q.shown_bgr[0][60, 20, 0]) == 0            # BGR channel 0 (blue) is 0, proving RGB->BGR swap
 
-    # Closing via window 'X' button (WND_PROP_VISIBLE < 1) exits cleanly after looping past T=3.
+    # Closing via window 'X' button (WND_PROP_VISIBLE < 1 or Qt cv2.error NULL guiReceiver) exits cleanly after looping past T=3.
     fake_cv2_x = _FakeCV2(keys=[-1] * 10, close_after_visible_checks=5)
     assert play_viewer(rgb_seq, cameras=("agentview", "eye_in_hand"), control_hz=1000.0,
                        panel_size=64, cv2_mod=fake_cv2_x) == 5
+    fake_cv2_qt = _FakeCV2(keys=[-1] * 10, close_after_visible_checks=4, raise_on_close=True)
+    assert play_viewer(rgb_seq, cameras=("agentview", "eye_in_hand"), control_hz=1000.0,
+                       panel_size=64, cv2_mod=fake_cv2_qt) == 4
 
     # 3. replay_episode streams upright frames to on_step and aborts cleanly + closes env when on_step returns False.
     task = discover_task_files(fake_libero, ["libero_spatial"])[0]

@@ -259,7 +259,12 @@ class _OpenCVWindow:
         if key in (27, ord("q"), ord("Q")):                       # Esc or q quits playback
             self.close()
             return False, False
-        if self._cv2.getWindowProperty(self.title, self._cv2.WND_PROP_VISIBLE) < 1:
+        cv2_err = getattr(self._cv2, "error", Exception)          # exact cv2.error on real OpenCV
+        try:
+            visible = self._cv2.getWindowProperty(self.title, self._cv2.WND_PROP_VISIBLE)
+        except cv2_err:                                           # Qt HighGUI raises NULL guiReceiver once window is closed
+            visible = 0.0
+        if visible < 1:
             self._open = False                                    # user clicked the window close button
             return False, False
         return True, (key == ord(" "))                            # Space toggles pause
@@ -269,10 +274,11 @@ class _OpenCVWindow:
         if not self._open:
             return
         self._open = False
+        cv2_err = getattr(self._cv2, "error", Exception)
         try:
             self._cv2.destroyWindow(self.title)
             self._cv2.waitKey(1)                                  # flush GUI close event on Linux/GTK/Qt
-        except Exception:                                         # window may already be destroyed on close button
+        except cv2_err:                                           # window may already be destroyed on close button
             pass
 
 
