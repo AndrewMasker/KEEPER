@@ -1,7 +1,12 @@
-"""Typed, torch-free configuration dataclass for the LIBERO data pipeline (keeper/data/).
+"""Dataset-agnostic, torch-free configuration dataclasses for KEEPER's data layer.
 
-Kept strictly ``torch``-free so Hydra schemas register and validate without
-importing PyTorch or HuggingFace transformers (see AGENTS.md).
+Kept strictly ``torch``-free (and free of HDF5/dataset libraries) so Hydra
+schemas register and validate without importing PyTorch, HuggingFace
+transformers, or dataset-specific dependencies (see AGENTS.md).
+
+Dataset-specific schemas (such as ``LiberoDataConfig`` in
+keeper/data/sources/libero/config.py) inherit ``BaseDataConfig`` and add only
+their own source-specific fields and allowlists.
 """
 
 from __future__ import annotations
@@ -9,35 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-LIBERO_SUITES = (
-    "libero_spatial",
-    "libero_object",
-    "libero_goal",
-    "libero_10",
-    "libero_90",
-)                                                                         # canonical LIBERO benchmark suite names
-TARGET_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")  # the 4 Stage-2/3 target suites (40 tasks)
-
-# Logical camera names -> HDF5 dataset keys inside each demo's `obs/` group.
-CAMERA_HDF5_KEYS: dict[str, str] = {
-    "agentview": "agentview_rgb",                                         # 3rd-person workspace camera
-    "eye_in_hand": "eye_in_hand_rgb",                                     # Franka Panda wrist camera
-}
-DEFAULT_CAMERAS = ("agentview", "eye_in_hand")                            # 2 cameras -> 2 x 64 = 128 SmolVLM tokens
-
-# All standard LIBERO proprioception arrays inside `obs/` and their widths.
-PROPRIO_DIMS: dict[str, int] = {
-    "ee_pos": 3,                                                          # end-effector position (x, y, z) in meters
-    "ee_ori": 3,                                                          # end-effector orientation (axis-angle) in radians
-    "gripper_states": 2,                                                  # left/right finger positions in meters
-    "joint_states": 7,                                                    # 7-DoF Franka Panda joint angles in radians
-}
-DEFAULT_PROPRIO_KEYS = ("ee_pos", "ee_ori", "gripper_states", "joint_states")  # all 4 fields = 15-D total
-
-ENV_DATA_ROOT = "KEEPER_DATA_ROOT"                                        # optional env var for portable external-SSD data path
-ENV_CACHE_DIR = "KEEPER_CACHE_DIR"                                        # optional env var for portable external-SSD cache path
+ENV_DATA_ROOT = "KEEPER_DATA_ROOT"                                # optional env var for portable external-SSD data path
+ENV_CACHE_DIR = "KEEPER_CACHE_DIR"                                # optional env var for portable external-SSD cache path
 
 
 def resolve_data_path(path: str | Path | None, env_var: str, fallback: str) -> Path:
@@ -56,53 +36,42 @@ def resolve_data_path(path: str | Path | None, env_var: str, fallback: str) -> P
 
 
 @dataclass
-class LiberoDataConfig:
-    """Settings for loading LIBERO HDF5 trajectories and optional cached SmolVLM visual tokens."""
+class BaseDataConfig:
+    """Shared settings inherited by every single-source dataset config under ``keeper/data/sources/``."""
 
-    name: str = "libero"
-    root: str = "data/libero"                                             # folder holding <suite>/*_demo.hdf5 (or SSD mount)
-    suites: list[str] = field(default_factory=lambda: ["libero_90"])      # training suite(s)
-    val_suites: list[str] = field(default_factory=lambda: ["libero_10"])  # held-out val suite(s); empty -> per-task val_fraction split
-    val_fraction: float = 0.0                                             # fraction of demos per task held out when val_suites is empty
-    use_cache: bool = False                                               # False: read raw RGB frames; True: read cached SmolVLM tokens
-    cache: str = "data/cache/smolvlm256m"                                 # offline token cache folder + stats.json
-    cache_stride: int = 1                                                 # frame stride of cached tokens (1 = every frame, any window start)
-    cameras: list[str] = field(default_factory=lambda: list(DEFAULT_CAMERAS))
-    proprio_keys: list[str] = field(default_factory=lambda: list(DEFAULT_PROPRIO_KEYS))
-    action_dim: int = 7                                                   # LIBERO OSC_POSE: [dx, dy, dz, ax, ay, az, gripper]
-    frameskip: int = 4                                                    # env steps per chunk (0.2 s at 20 Hz, uniform across P and pi)
-    filter_noops: bool = False                                            # False: true 20 Hz for WM; True: drop teleop pause steps (e.g. policy)
-    noop_eps: float = 1e-4                                                # max abs delta threshold for no-op detection
-    flip_vertical: bool = True                                            # MuJoCo OpenGL renders bottom-row-first -> upright, un-mirrored
-    max_tasks: Optional[int] = None                                       # cap tasks per suite (smoke tests)
-    max_demos_per_task: Optional[int] = None                              # cap demos per task (low-data ablations / smoke tests)
+    name: str = ""                                                # dataset source module name under keeper/data/sources/<name>/
+    root: str = "data"                                            # dataset root directory (or SSD mount)
+    use_cache: bool = False                                       # False: read raw RGB from source; True: read cached VLM tokens
+    cache: str = "data/cache/smolvlm256m"                         # offline token cache root + stats.json
+    cache_stride: int = 1                                         # frame stride of cached tokens (1 = every frame, any window start)
+    cameras: list[str] = field(default_factory=list)              # ordered logical camera names
+    proprio_keys: list[str] = field(default_factory=list)         # ordered proprioception fields concatenated into obs["proprio"]
+    action_dim: int = 7                                           # width of raw per-step action vectors
+    frameskip: int = 4                                            # env steps per chunk (uniform across P and pi)
+    filter_noops: bool = False                                    # False: true env rate (WM); True: drop stationary no-ops (policy)
+    noop_eps: float = 1e-4                                        # max abs delta threshold for no-op detection
+    val_fraction: float = 0.0                                     # per-task random holdout fraction into "train_heldout" val split
+    val_split_seed: int = 0                                       # deterministic seed for random per-task val_fraction holdout
+    max_tasks: Optional[int] = None                               # cap tasks per subset (smoke tests)
+    max_episodes_per_task: Optional[int] = None                   # cap episodes per task (low-data ablations / smoke tests)
 
     @property
-    def proprio_dim(self) -> int:
-        """Total concatenated proprioception width for the configured ``proprio_keys``."""
-        return sum(PROPRIO_DIMS[k] for k in self.proprio_keys)
+    def num_cameras(self) -> int:
+        """Number of configured camera views."""
+        return len(self.cameras)
 
     def __post_init__(self) -> None:
-        """Reject invalid suites, cameras, proprio keys, strides, or caps at construction."""
-        if not self.suites:
-            raise ValueError("data.suites must contain at least one suite")
-        for s in (*self.suites, *self.val_suites):
-            if s not in LIBERO_SUITES:
-                raise ValueError(f"unknown LIBERO suite {s!r}; expected one of {LIBERO_SUITES}")
+        """Reject invalid split, camera, proprio, stride, or cap settings at construction."""
+        if not self.name:
+            raise ValueError("data.name must be a non-empty dataset source name")
         if not 0.0 <= self.val_fraction < 1.0:
             raise ValueError(f"data.val_fraction must be in [0, 1); got {self.val_fraction}")
         if not self.cameras:
             raise ValueError("data.cameras must contain at least one camera")
-        for c in self.cameras:
-            if c not in CAMERA_HDF5_KEYS:
-                raise ValueError(f"unknown camera {c!r}; expected one of {tuple(CAMERA_HDF5_KEYS)}")
         if len(set(self.cameras)) != len(self.cameras):
             raise ValueError(f"data.cameras must not contain duplicates; got {self.cameras!r}")
         if not self.proprio_keys:
             raise ValueError("data.proprio_keys must contain at least one proprioception field")
-        for k in self.proprio_keys:
-            if k not in PROPRIO_DIMS:
-                raise ValueError(f"unknown proprio key {k!r}; expected one of {tuple(PROPRIO_DIMS)}")
         if len(set(self.proprio_keys)) != len(self.proprio_keys):
             raise ValueError(f"data.proprio_keys must not contain duplicates; got {self.proprio_keys!r}")
         if self.action_dim < 1:
@@ -120,5 +89,45 @@ class LiberoDataConfig:
             raise ValueError(f"data.noop_eps must be >= 0; got {self.noop_eps}")
         if self.max_tasks is not None and self.max_tasks < 1:
             raise ValueError(f"data.max_tasks must be >= 1 or None; got {self.max_tasks}")
-        if self.max_demos_per_task is not None and self.max_demos_per_task < 1:
-            raise ValueError(f"data.max_demos_per_task must be >= 1 or None; got {self.max_demos_per_task}")
+        if self.max_episodes_per_task is not None and self.max_episodes_per_task < 1:
+            raise ValueError(f"data.max_episodes_per_task must be >= 1 or None; got {self.max_episodes_per_task}")
+
+
+@dataclass
+class MixtureSourceEntry:
+    """One weighted training source entry inside ``MixtureDataConfig.train``."""
+
+    source: Any = None                                            # concrete source config (dataclass or dict with "name")
+    weight: float = 1.0                                           # relative sampling weight across mixture entries (> 0)
+
+    def __post_init__(self) -> None:
+        """Reject missing source configs or non-positive mixture weights."""
+        if self.source is None:
+            raise ValueError("mixture entry must specify a non-null source config")
+        if self.weight <= 0.0:
+            raise ValueError(f"mixture entry weight must be > 0; got {self.weight}")
+
+
+@dataclass
+class MixtureDataConfig:
+    """Compose multiple weighted training sources and named validation datasets.
+
+    Each entry in ``train`` is a ``MixtureSourceEntry`` (any registered source
+    config + relative sampling ``weight``), and ``val`` maps human-readable
+    validation split names to source configs (for example ``{"libero_10": ...,
+    "robomimic_val": ...}``).
+    """
+
+    name: str = "mixture"                                         # identifies mixture dispatch in build_datasets()
+    train: list[MixtureSourceEntry] = field(default_factory=list)  # weighted training source configs
+    val: dict[str, Any] = field(default_factory=dict)             # named validation source configs
+    shared_stats: bool = True                                     # True: one train-only DatasetStats across sources; False: per-source
+    mix_seed: int = 0                                             # deterministic seed for MixtureWindowDataset sampling
+    epoch_size: Optional[int] = None                              # windows per epoch (None = sum of component dataset lengths)
+
+    def __post_init__(self) -> None:
+        """Reject invalid mixture name, empty train list, or non-positive epoch size."""
+        if self.name != "mixture":
+            raise ValueError(f"MixtureDataConfig.name must be 'mixture'; got {self.name!r}")
+        if self.epoch_size is not None and self.epoch_size < 1:
+            raise ValueError(f"data.epoch_size must be >= 1 or None; got {self.epoch_size}")

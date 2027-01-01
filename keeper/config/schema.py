@@ -58,10 +58,12 @@ class TrainPerfSettings(PerfSettings):
 
 def register_schemas() -> None:
     """Store all registered dataclass schemas in Hydra's ``ConfigStore``."""
-    cs = ConfigStore.instance()                                        # Hydra's global registry of in-code configs
-    cs.store(name="perf_schema", node=PerfSettings)                    # shared perf settings block
-    cs.store(name="train_perf_schema", node=TrainPerfSettings)         # training perf settings block
-    from keeper.encoders.config import SmolVLMConfig                   # torch-free
-    cs.store(name="smolvlm_schema", node=SmolVLMConfig)                # frozen SmolVLM-256M encoder settings block
-    from keeper.data.config import LiberoDataConfig                    # torch-free
-    cs.store(group="data", name="libero_schema", node=LiberoDataConfig)  # LIBERO HDF5 + cache data group schema
+    cs = ConfigStore.instance()                                                   # Hydra's global registry of in-code configs
+    cs.store(name="perf_schema", node=PerfSettings)                               # shared perf settings block
+    cs.store(name="train_perf_schema", node=TrainPerfSettings)                    # training perf settings block
+    from keeper.encoders.config import SmolVLMConfig                              # torch-free
+    cs.store(name="smolvlm_schema", node=SmolVLMConfig)                           # frozen SmolVLM-256M encoder settings block
+    from keeper.data.config import MixtureDataConfig                              # torch-free
+    cs.store(group="data", name="mixture_schema", node=MixtureDataConfig)         # multi-source weighted mixture data schema
+    from keeper.data.sources.libero.config import LiberoDataConfig                # torch-free
+    cs.store(group="data", name="libero_schema", node=LiberoDataConfig)           # LIBERO HDF5 + cache data group schema

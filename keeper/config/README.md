@@ -8,5 +8,5 @@ This package stays `torch`-free so Hydra schemas can be registered and validated
 
 | File | What it holds |
 | --- | --- |
-| [schema.py](schema.py) | Shared `torch`-free config dataclasses (`PerfSettings`, `TrainPerfSettings`), allowed-value constants (`PRECISIONS`, `TOGGLES`, `COMPILE_MODES`), and `register_schemas()` (also registering `smolvlm_schema` and `data/libero_schema`) |
+| [schema.py](schema.py) | Shared `torch`-free config dataclasses (`PerfSettings`, `TrainPerfSettings`), allowed-value constants (`PRECISIONS`, `TOGGLES`, `COMPILE_MODES`), and `register_schemas()` (also registering `smolvlm_schema`, `data/mixture_schema`, and `data/libero_schema`) |
 | [`__init__.py`](__init__.py) | Package marker |

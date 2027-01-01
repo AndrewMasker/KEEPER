@@ -30,7 +30,7 @@ from keeper.perf import (
     resolve_perf,
 )
 from keeper.progress import Progress, fmt_rate, fmt_time, stage
-from keeper.registry import build_model, get_suite
+from keeper.registry import build_data_source, build_model, get_suite
 from keeper.runs import (
     load_checkpoint,
     load_model_state,
@@ -215,16 +215,24 @@ def test_registry_validates_names_rejects_library_packages_and_loads_components(
         build_model({"name": "blocks"})                            # shared library is not a runnable model
     with pytest.raises(KeyError, match="no keeper.suites.nonexistent_xyz"):
         get_suite("nonexistent_xyz")
+    with pytest.raises(KeyError, match="no keeper.data.sources.nonexistent_xyz"):
+        build_data_source({"name": "nonexistent_xyz"})
+    with pytest.raises(KeyError, match="non-empty string 'name'"):
+        build_data_source({})
 
-    # Dynamically inject a fake model and suite module to test the happy path cleanly.
+    # Dynamically inject a fake model, data source, and suite module to test the happy path cleanly.
     fake_model_mod = types.ModuleType("keeper.models._fake_test_model")
     fake_model_mod.build = lambda cfg: ("built", cfg["width"])
+    fake_data_mod = types.ModuleType("keeper.data.sources._fake_test_source")
+    fake_data_mod.build = lambda cfg: ("source", cfg["root"])
     fake_suite_mod = types.ModuleType("keeper.suites._fake_test_suite")
     fake_suite_mod.run = lambda cfg, model, device: {"ok": True}
     monkeypatch.setitem(sys.modules, "keeper.models._fake_test_model", fake_model_mod)
+    monkeypatch.setitem(sys.modules, "keeper.data.sources._fake_test_source", fake_data_mod)
     monkeypatch.setitem(sys.modules, "keeper.suites._fake_test_suite", fake_suite_mod)
 
     assert build_model({"name": "_fake_test_model", "width": 32}) == ("built", 32)
+    assert build_data_source({"name": "_fake_test_source", "root": "/tmp/x"}) == ("source", "/tmp/x")
     assert get_suite("_fake_test_suite")(None, None, None) == {"ok": True}
 
 

@@ -1,26 +1,27 @@
-"""Single source of truth for LIBERO normalization stats and boundary unit conversions.
+"""Single source of truth for dataset-agnostic normalization stats and boundary unit conversions.
 
 See docs/keeper_training.md (Section 2) and AGENTS.md ("Units at boundaries")::
 
     Quantity          Env / Dataset units                     Model units
     ----------------  --------------------------------------  ---------------------------------------------------
-    Actions           7-D OSC_POSE commands in [-1, 1]        quantile q01/q99 -> [-1, 1], clipped [-1.5, 1.5]
+    Actions           raw per-step env commands               quantile q01/q99 -> [-1, 1], clipped [-1.5, 1.5]
                                                               (binary gripper -1/+1 maps to -1/+1 automatically)
-    Proprioception    meters, axis-angle rad, gripper width,  per-dimension z-score (stored per named field so
-                      7-DoF joint rad (15-D default)          models can select any subset of proprio_keys)
+    Proprioception    raw physical units per named field      per-dimension z-score (stored per named field so
+                                                              models can select any subset of proprio_keys)
     SmolVLM tokens    raw frozen SmolVLM-256M projector       dataset-standardized (x - mu_vlm) / sigma_vlm for
                       outputs (..., 64, 576), std ~5.5        D_vis MSE loss; MUST un-standardize back to raw
                                                               projector scale before feeding into frozen SmolVLM
 
 All stats serialize to portable UTF-8 JSON (zero pickle, zero host-specific
 absolute paths) so an external SSD cache works identically across Linux, macOS,
-and Windows.
+and Windows. Stats are always fit strictly on training splits—never on held-out
+validation suites or episodes.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import TypeVar
@@ -29,8 +30,7 @@ import h5py
 import numpy as np
 import torch
 
-from keeper.data.config import DEFAULT_PROPRIO_KEYS
-from keeper.data.libero import TaskFileInfo, extract_proprio_parts, list_demo_keys
+from keeper.data.base import EpisodeMeta, EpisodeSource, cache_file_for_episode
 
 ArrayT = TypeVar("ArrayT", np.ndarray, torch.Tensor)
 STAT_EPS = 1e-6                                                   # numerical floor preventing division by zero
@@ -92,8 +92,8 @@ def _match(stat: np.ndarray, like: ArrayT) -> ArrayT:
 
 
 @dataclass
-class LiberoStats:
-    """Dataset-level normalization statistics for LIBERO actions, proprioception, and SmolVLM tokens."""
+class DatasetStats:
+    """Dataset-level normalization statistics for actions, proprioception, and SmolVLM tokens."""
 
     action_q01: np.ndarray                                        # (action_dim,) float32 1st percentile
     action_q99: np.ndarray                                        # (action_dim,) float32 99th percentile
@@ -104,6 +104,7 @@ class LiberoStats:
     vlm_std: np.ndarray | None = None                             # (d_vlm,) float32 per-channel std (>= STAT_EPS)
     n_action_frames: int = 0                                      # audit metadata: frames used for action/proprio stats
     n_vlm_tokens: int = 0                                         # audit metadata: tokens used for VLM stats
+    subsets: list[str] = field(default_factory=list)              # audit metadata: sorted "<source>/<subset>" splits fit on
 
     # ------------------------------------------------------------ actions
 
@@ -113,7 +114,7 @@ class LiberoStats:
         return np.where(np.abs(span) > STAT_EPS, span, 1.0).astype(np.float32)
 
     def normalize_actions(self, actions: ArrayT) -> ArrayT:
-        """Env ``OSC_POSE`` actions -> quantile-normalized ``[-1, 1]``, clipped to ``[-action_clip, action_clip]``.
+        """Env actions -> quantile-normalized ``[-1, 1]``, clipped to ``[-action_clip, action_clip]``.
 
         Binary gripper commands in ``{-1, +1}`` have ``q01 = -1, q99 = +1``, so
         ``2 * (a - (-1)) / 2 - 1 = a`` maps ``-1 -> -1`` and ``+1 -> +1`` exactly.
@@ -129,7 +130,7 @@ class LiberoStats:
         return np.clip(normed, -self.action_clip, self.action_clip).astype(np.float32)  # type: ignore[return-value]
 
     def denormalize_actions(self, actions_norm: ArrayT) -> ArrayT:
-        """Quantile-normalized model actions -> raw env ``OSC_POSE`` scale."""
+        """Quantile-normalized model actions -> raw env action scale."""
         if actions_norm.shape[-1] != self.action_q01.shape[0]:
             raise ValueError(f"expected action dim {self.action_q01.shape[0]}, got {actions_norm.shape[-1]}")
         q01 = _match(self.action_q01, actions_norm)
@@ -146,7 +147,7 @@ class LiberoStats:
         means, stds = [], []
         for k in proprio_keys:
             if k not in self.proprio_mean or k not in self.proprio_std:
-                raise KeyError(f"proprio key {k!r} missing from LiberoStats; available: {sorted(self.proprio_mean)}")
+                raise KeyError(f"proprio key {k!r} missing from DatasetStats; available: {sorted(self.proprio_mean)}")
             means.append(self.proprio_mean[k])
             stds.append(np.maximum(self.proprio_std[k], STAT_EPS))
         return np.concatenate(means, axis=0).astype(np.float32), np.concatenate(stds, axis=0).astype(np.float32)
@@ -174,7 +175,7 @@ class LiberoStats:
     def _require_vlm_stats(self, dim: int) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(vlm_mean, vlm_std)`` after checking they exist and match ``dim``."""
         if self.vlm_mean is None or self.vlm_std is None:
-            raise RuntimeError("LiberoStats has no vlm_mean/vlm_std; run `python -m keeper.data.cache` first")
+            raise RuntimeError("DatasetStats has no vlm_mean/vlm_std; run `python -m keeper.data.cache` first")
         if self.vlm_mean.shape[0] != dim:
             raise ValueError(f"expected VLM token dim {self.vlm_mean.shape[0]}, got {dim}")
         return self.vlm_mean, np.maximum(self.vlm_std, STAT_EPS)
@@ -207,11 +208,12 @@ class LiberoStats:
             "vlm_std": None if self.vlm_std is None else self.vlm_std.astype(np.float32).tolist(),
             "n_action_frames": int(self.n_action_frames),
             "n_vlm_tokens": int(self.n_vlm_tokens),
+            "subsets": list(self.subsets),
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "LiberoStats":
-        """Reconstruct ``LiberoStats`` from a JSON dict."""
+    def from_dict(cls, data: dict) -> "DatasetStats":
+        """Reconstruct ``DatasetStats`` from a JSON dict."""
         return cls(
             action_q01=np.asarray(data["action_q01"], dtype=np.float32),
             action_q99=np.asarray(data["action_q99"], dtype=np.float32),
@@ -222,6 +224,7 @@ class LiberoStats:
             vlm_std=None if data.get("vlm_std") is None else np.asarray(data["vlm_std"], dtype=np.float32),
             n_action_frames=int(data.get("n_action_frames", 0)),
             n_vlm_tokens=int(data.get("n_vlm_tokens", 0)),
+            subsets=list(data.get("subsets", [])),
         )
 
     def save(self, path: str | Path) -> Path:
@@ -234,63 +237,140 @@ class LiberoStats:
         return dest
 
     @classmethod
-    def load(cls, path: str | Path) -> "LiberoStats":
-        """Load ``LiberoStats`` from UTF-8 JSON."""
+    def load(cls, path: str | Path) -> "DatasetStats":
+        """Load ``DatasetStats`` from UTF-8 JSON."""
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
-def compute_action_proprio_stats(
-    task_files: Sequence[TaskFileInfo],
+def compute_mixture_action_proprio_stats(
+    entries: Sequence[tuple[EpisodeSource, Sequence[EpisodeMeta]]],
     *,
-    proprio_keys: Sequence[str] = DEFAULT_PROPRIO_KEYS,
-    max_demos_per_task: int | None = None,
+    proprio_keys: Sequence[str] | None = None,
     action_clip: float = 1.5,
-) -> LiberoStats:
-    """Compute exact action ``q01``/``q99`` quantiles and per-field proprio mean/std across ``task_files``.
+) -> DatasetStats:
+    """Compute exact action ``q01``/``q99`` quantiles and per-field proprio mean/std across ``entries``.
 
-    Always computes stats for every field in ``proprio_keys`` (all 4 standard
-    LIBERO fields by default) so downstream models can freely choose any subset
-    of proprioception keys without recomputing stats.
+    When ``proprio_keys`` is ``None``, computes stats for the intersection of
+    ``source.all_proprio_keys`` across all sources (which equals all available
+    fields for a single source) so downstream models can freely select any
+    subset of proprioception keys without recomputing stats.
     """
-    if not task_files:
-        raise ValueError("task_files must be non-empty")
+    if not entries:
+        raise ValueError("entries must be non-empty")
+
+    if proprio_keys is None:
+        shared = list(entries[0][0].all_proprio_keys)
+        for source, _ in entries[1:]:
+            allowed = set(source.all_proprio_keys)
+            shared = [k for k in shared if k in allowed]
+        if not shared:
+            raise ValueError("sources in mixture share no common proprioception keys")
+        resolved_keys = tuple(shared)
+    else:
+        resolved_keys = tuple(proprio_keys)
 
     all_actions: list[np.ndarray] = []
     proprio_acc: dict[str, RunningChannelStats] = {}
+    subsets_seen: set[str] = set()
     n_frames = 0
 
-    for info in task_files:
-        with h5py.File(info.path, "r") as f:
-            demos = list_demo_keys(f)
-            if max_demos_per_task is not None:
-                demos = demos[:max_demos_per_task]
-            for dk in demos:
-                grp = f["data"][dk]
-                act = np.asarray(grp["actions"][()], dtype=np.float32)    # (T, 7)
-                all_actions.append(act)
-                n_frames += act.shape[0]
-                parts = extract_proprio_parts(grp["obs"], proprio_keys)
-                for k, arr in parts.items():
-                    if k not in proprio_acc:
-                        proprio_acc[k] = RunningChannelStats(arr.shape[-1])
-                    proprio_acc[k].update(arr)
+    for source, episodes in entries:
+        for ep in episodes:
+            act = source.read_actions(ep)                         # (T, action_dim) float32
+            if all_actions and act.shape[-1] != all_actions[0].shape[-1]:
+                raise ValueError(
+                    f"action_dim mismatch across mixture: expected {all_actions[0].shape[-1]}, "
+                    f"got {act.shape[-1]} in {ep.source}/{ep.subset}/{ep.task}/{ep.episode_id}"
+                )
+            all_actions.append(act)
+            n_frames += int(act.shape[0])
+            subsets_seen.add(f"{ep.source}/{ep.subset}")
+            parts = source.read_proprio(ep, resolved_keys)
+            for k, arr in parts.items():
+                if k not in proprio_acc:
+                    proprio_acc[k] = RunningChannelStats(arr.shape[-1])
+                proprio_acc[k].update(arr)
 
-    stacked = np.concatenate(all_actions, axis=0)                         # (N_frames, 7)
+    if not all_actions:
+        raise ValueError("cannot compute action/proprio stats over 0 episodes")
+
+    stacked = np.concatenate(all_actions, axis=0)                 # (N_frames, action_dim)
     q01 = np.quantile(stacked, 0.01, axis=0).astype(np.float32)
     q99 = np.quantile(stacked, 0.99, axis=0).astype(np.float32)
 
     proprio_mean: dict[str, np.ndarray] = {}
     proprio_std: dict[str, np.ndarray] = {}
-    for k in proprio_keys:
+    for k in resolved_keys:
         mean, std = proprio_acc[k].finalize()
         proprio_mean[k] = mean
         proprio_std[k] = std
 
-    return LiberoStats(
+    return DatasetStats(
         action_q01=q01,
         action_q99=q99,
         proprio_mean=proprio_mean,
         proprio_std=proprio_std,
         action_clip=action_clip,
         n_action_frames=n_frames,
+        subsets=sorted(subsets_seen),
     )
+
+
+def compute_action_proprio_stats(
+    source: EpisodeSource,
+    episodes: Sequence[EpisodeMeta],
+    *,
+    proprio_keys: Sequence[str] | None = None,
+    action_clip: float = 1.5,
+) -> DatasetStats:
+    """Compute exact action ``q01``/``q99`` quantiles and per-field proprio mean/std for one ``EpisodeSource``."""
+    return compute_mixture_action_proprio_stats(
+        [(source, episodes)],
+        proprio_keys=proprio_keys,
+        action_clip=action_clip,
+    )
+
+
+def compute_vlm_token_stats(
+    episodes: Sequence[EpisodeMeta],
+    cache_root: str | Path,
+    *,
+    cameras: Sequence[str],
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Stream float64 per-channel ``(vlm_mean, vlm_std, n_tokens)`` strictly over ``episodes``.
+
+    Groups ``episodes`` by ``cache_rel_path`` so each cached task HDF5 is
+    opened once, and reads only the listed ``episode_id``s (guaranteeing
+    held-out validation episodes never leak into VLM stats).
+    """
+    if not episodes:
+        raise ValueError("episodes must be non-empty to compute VLM token stats")
+
+    by_file: dict[Path, list[EpisodeMeta]] = {}
+    for ep in episodes:
+        by_file.setdefault(cache_file_for_episode(cache_root, ep), []).append(ep)
+
+    acc: RunningChannelStats | None = None
+    for cache_path, ep_list in by_file.items():
+        if not cache_path.is_file():
+            raise FileNotFoundError(f"missing cached token file {cache_path}")
+        with h5py.File(cache_path, "r") as cf:
+            if "data" not in cf:
+                raise KeyError(f"{cache_path}: missing 'data' group")
+            data_grp = cf["data"]
+            for ep in ep_list:
+                if ep.episode_id not in data_grp:
+                    raise KeyError(f"{cache_path}: missing cached episode {ep.episode_id!r}")
+                dgrp = data_grp[ep.episode_id]
+                for cam in cameras:
+                    key = f"{cam}_tokens"
+                    if key not in dgrp:
+                        raise KeyError(f"{cache_path}/{ep.episode_id}: missing {key!r}")
+                    arr = np.asarray(dgrp[key][()], dtype=np.float32)  # (T_c, n_patches, d_vlm)
+                    if acc is None:
+                        acc = RunningChannelStats(arr.shape[-1])
+                    acc.update(arr)
+    if acc is None:
+        raise ValueError("no cached visual tokens found to compute VLM stats")
+    mean, std = acc.finalize()
+    return mean, std, acc.count

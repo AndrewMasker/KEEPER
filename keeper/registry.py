@@ -1,24 +1,29 @@
-"""Find a model or an eval suite from its config ``name``: the name is the module's name.
+"""Find a model, data source, or eval suite from its config ``name``: the name is the module's name.
 
-Train and eval never branch on a component's name. They hand it to this
-module, which imports the module of that name and returns one function from
-it. There is no table to register in: the folder layout is the registry::
+Train, eval, caching, and dataset builders never branch on a component's name.
+They hand it to this module, which imports the module of that name and returns
+one function from it. There is no table to register in: the folder layout is
+the registry::
 
-    model.name: world_model  ->  keeper/models/world_model/  build(cfg) -> model
-    suite.name: diagnostics  ->  keeper/suites/diagnostics.py  run(cfg, model, device) -> results dict
+    model.name: world_model  ->  keeper/models/world_model/        build(cfg) -> model
+    data.name:  libero       ->  keeper/data/sources/libero/       build(cfg) -> EpisodeSource
+    suite.name: diagnostics  ->  keeper/suites/diagnostics.py      run(cfg, model, device) -> results dict
 
 To add a model, add a package under keeper/models/ whose ``__init__.py``
-exports ``build``; to add a suite, add a module under keeper/suites/ that
-defines ``run``. Library-only packages like keeper/models/blocks/ omit
-``build`` so they cannot be instantiated as runnable models.
+exports ``build``; to add a dataset source, add a package under
+keeper/data/sources/ whose ``__init__.py`` exports ``build``; to add a suite,
+add a module under keeper/suites/ that defines ``run``. Library-only packages
+like keeper/models/blocks/ omit ``build`` so they cannot be instantiated as
+runnable models.
 
 Only the module that is asked for gets imported, so naming one component does
-not pull in optional or heavy dependencies (such as HuggingFace or MuJoCo)
-from others.
+not pull in optional or heavy dependencies (such as HuggingFace, HDF5, or
+MuJoCo) from others.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import importlib
 from typing import Any, Callable
 
@@ -49,6 +54,19 @@ def _load(package: str, name: str, attr: str) -> Any:
 def build_model(cfg: dict) -> Any:
     """Build the model named by ``cfg["name"]`` (the resolved ``model`` config group) with its ``build(cfg)``."""
     return _load("keeper.models", cfg["name"], "build")(cfg)
+
+
+def build_data_source(cfg: Any) -> Any:
+    """Build the ``EpisodeSource`` named by ``cfg["name"]`` (or ``cfg.name``) via ``keeper.data.sources.<name>.build(cfg)``."""
+    name = cfg.get("name", "") if isinstance(cfg, Mapping) else getattr(cfg, "name", "")
+    if not isinstance(name, str) or not name:
+        raise KeyError("data config must specify a non-empty string 'name'")
+    return _load("keeper.data.sources", name, "build")(cfg)
+
+
+def get_data_source_hook(name: str, attr: str) -> Any:
+    """Return an optional CLI/tooling hook ``attr`` from ``keeper.data.sources.<name>``."""
+    return _load("keeper.data.sources", name, attr)
 
 
 def get_suite(name: str) -> Callable[..., dict]:

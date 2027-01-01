@@ -1,12 +1,13 @@
 # CLI Guide
 
-Practical command-line recipes for everything implemented in **KEEPER** today: environment setup, downloading LIBERO HDF5 suites, inspecting and replaying demos in MuJoCo, smoke-testing and inspecting SmolVLM hidden states, and building the offline SmolVLM visual token cache.
+Practical command-line recipes for everything implemented in **KEEPER** today: environment setup, downloading datasets, inspecting and replaying episodes, smoke-testing and inspecting SmolVLM hidden states, building namespaced offline SmolVLM token caches with train-only `stats.json`, and loading single-source or weighted mixture datasets.
 
 All commands run from the repository root through `uv run`. Every setting and its default lives once in its `torch`-free dataclass (see [configs.md](configs.md)):
 
 - Runtime `perf.*`: [`keeper/config/schema.py`](../keeper/config/schema.py) (`PerfSettings`, `TrainPerfSettings`)
 - Frozen SmolVLM encoder: [`keeper/encoders/config.py`](../keeper/encoders/config.py) (`SmolVLMConfig`)
-- LIBERO data pipeline: [`keeper/data/config.py`](../keeper/data/config.py) (`LiberoDataConfig`)
+- Dataset-agnostic data & mixtures: [`keeper/data/config.py`](../keeper/data/config.py) (`BaseDataConfig`, `MixtureDataConfig`)
+- LIBERO data source plugin: [`keeper/data/sources/libero/config.py`](../keeper/data/sources/libero/config.py) (`LiberoDataConfig`)
 
 ---
 
@@ -31,15 +32,15 @@ export KEEPER_DATA_ROOT=/media/$USER/SSD/libero
 export KEEPER_CACHE_DIR=/media/$USER/SSD/cache_smolvlm256m
 ```
 
-Passing `--root` or `--out` on the command line always overrides the environment variable. Nothing inside the downloaded HDF5s, cached token files, or `stats.json` records host-specific absolute paths or symlinks.
+Passing `--root` or `--out` on the command line always overrides the environment variable. Nothing inside the downloaded files, cached token files (`<cache>/<source>/<subset>/<task>_tokens.h5`), or `stats.json` records host-specific absolute paths or symlinks.
 
 ---
 
-## 2. Downloading LIBERO datasets (`keeper.download`)
+## 2. Downloading datasets (`keeper.download`)
 
-[`keeper/download.py`](../keeper/download.py) downloads standard LIBERO `.hdf5` suites from HuggingFace (`yifengzhu-hf/LIBERO-datasets`) with HTTP `Range` resume (`.part` -> atomic rename) and skips files whose size already matches. It requires no PyTorch, SmolVLM, or simulator packages.
+[`keeper/download.py`](../keeper/download.py) dispatches by `--dataset <name>` (default `libero`) to `keeper/data/sources/<dataset>/download.py` using stdlib HTTP `Range` resume (`.part` -> atomic rename) and skips files whose size already matches. It requires no PyTorch, SmolVLM, or simulator packages.
 
-### Suite sizes on disk (uncompressed HDF5)
+### LIBERO suite sizes on disk (uncompressed HDF5)
 
 | `--suites` value | Tasks | Demos | Size |
 | --- | ---: | ---: | ---: |
@@ -69,23 +70,23 @@ Set `HF_TOKEN` in your environment if you hit HuggingFace Hub rate limits. Re-ru
 
 ---
 
-## 3. Inspecting LIBERO demos and MuJoCo replay (`keeper.data.inspect`)
+## 3. Inspecting episodes and optional simulator replay (`keeper.data.inspect`)
 
-[`keeper/data/inspect.py`](../keeper/data/inspect.py) works directly on downloaded HDF5 files—no token cache required.
+[`keeper/data/inspect.py`](../keeper/data/inspect.py) works on any dataset plugin under `keeper/data/sources/` (`--dataset libero` by default)—no token cache required.
 
-### HDF5 inspection and upright previews (base CPU deps only)
+### Inspection and upright previews (base CPU deps only)
 
 ```bash
-# Inspect demo 0 of task 0 in libero_spatial, and save an upright contact-sheet PNG + animated GIF:
+# Inspect episode 0 of task 0 in libero_spatial, and save an upright contact-sheet PNG + animated GIF:
 uv run python -m keeper.data.inspect \
   --root /media/$USER/SSD/libero \
   --suite libero_spatial \
   --task-index 0 \
-  --demo 0 \
+  --episode 0 \
   --save-grid preview.png \
   --save-gif preview.gif
 
-# Or point directly at any *_demo.hdf5 file:
+# Or point directly at any LIBERO *_demo.hdf5 file:
 uv run python -m keeper.data.inspect \
   --file /media/$USER/SSD/libero/libero_spatial/pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate_demo.hdf5 \
   --demo demo_5 \
@@ -93,17 +94,17 @@ uv run python -m keeper.data.inspect \
 ```
 
 What it prints and checks:
-- Suite, task name, extracted natural-language prompt, total demos in the file, step count and duration at 20 Hz, and exact **no-op step count and percentage**.
-- Action shape and `[min, max]` ranges (including binary gripper `[-1.0, 1.0]`).
-- Every available proprioception field (`ee_pos`, `ee_ori`, `gripper_states`, `joint_states`) with its shape and `[min, mean, max]`.
-- Preview images apply [`orient_libero_frame`](../keeper/data/libero.py) (pure vertical flip, upright and un-mirrored). Pass `--no-flip` only if you want to inspect MuJoCo's raw bottom-row-first OpenGL layout.
+- Source, subset/suite, task name, extracted natural-language prompt, total episodes in the task, step count and duration at the source's `control_hz`, and exact **no-op step count and percentage**.
+- Action shape and `[min, max]` ranges (including the trailing gripper dimension).
+- Every available proprioception field with its shape and `[min, mean, max]`.
+- Preview images come straight from the source's upright `read_rgb()` (for LIBERO, [`orient_libero_frame`](../keeper/data/sources/libero/source.py) applies a pure vertical flip). Pass `--no-flip` only if you want to inspect raw bottom-row-first OpenGL frames.
 
-### Live MuJoCo replay (`--mujoco`, `--viewer`)
+### Live simulator replay (`--replay` / `--mujoco`, `--viewer`)
 
-Works out of the box after `uv sync` (`hf-libero` fetches LIBERO's 3D scene meshes/textures from HuggingFace Hub into its local cache on first sim launch):
+Works out of the box for LIBERO after `uv sync` (`hf-libero` fetches LIBERO's 3D scene meshes/textures from HuggingFace Hub into its local cache on first sim launch):
 
 ```bash
-# Headless replay in MuJoCo: prints success + max ee_pos drift and renders HDF5 vs. sim comparison rows:
+# Headless replay in MuJoCo: prints success + max ee_pos drift and renders recorded vs. sim comparison rows:
 uv run python -m keeper.data.inspect \
   --root /media/$USER/SSD/libero --suite libero_spatial --task-index 0 --demo 0 \
   --mujoco --save-grid compare.png --save-gif compare.gif
@@ -151,8 +152,6 @@ uv run python -m keeper.encoders.smolvlm \
 
 ### Inspecting per-layer hidden-state values in Python
 
-To inspect actual hidden-state statistics (`mean`, `std`, `min`/`max`, per-token L2 norms) produced by any `SmolVLMConfig`:
-
 ```bash
 uv run python -c '
 from keeper.encoders import SmolVLM, SmolVLMConfig
@@ -173,11 +172,13 @@ for i, layer in enumerate(vlm.text_layers):
 
 ---
 
-## 5. Building the offline SmolVLM token cache and `stats.json` (`keeper.data.cache`)
+## 5. Building the offline SmolVLM token cache and train-only `stats.json` (`keeper.data.cache`)
 
-[`keeper/data/cache.py`](../keeper/data/cache.py) is a standalone, resumable CLI that runs only the frozen vision tower + connector (`SmolVLM(load_vision=True, load_text=False)`), writes one atomic `float16` HDF5 per task (`<out>/<suite>/<task>_tokens.h5`), and saves portable `<out>/stats.json`.
+[`keeper/data/cache.py`](../keeper/data/cache.py) is a dataset-agnostic, resumable CLI that runs only the frozen vision tower + connector (`SmolVLM(load_vision=True, load_text=False)`), writes one atomic `float16` HDF5 per task under `<out>/<source>/<subset>/<task>_tokens.h5`, and writes portable train-scoped `stats.json`.
 
-### Estimated cache disk footprint (`float16`, 2 cameras × 64 × 576 = 147.5 KB/frame)
+Token caching and `stats.json` fitting are cleanly decoupled so you can cache all suites once and fit `stats.json` strictly on whichever training suites/mixture you use (preventing validation leakage):
+
+### Estimated LIBERO cache disk footprint (`float16`, 2 cameras × 64 × 576 = 147.5 KB/frame)
 
 | Scope | `--stride 1` (every frame, any window start) | `--stride 4` (`frameskip`-aligned only) |
 | --- | ---: | ---: |
@@ -188,59 +189,63 @@ for i, layer in enumerate(vlm.text_layers):
 ### Common commands
 
 ```bash
-# Cache libero_spatial at stride=1 (default: allows windows to start on any env frame):
+# Recommended workflow: cache ALL suites once without writing mixed stats.json:
 uv run python -m keeper.data.cache \
   --root /media/$USER/SSD/libero \
   --out /media/$USER/SSD/cache_smolvlm256m \
-  --suites libero_spatial
+  --suites all --no-stats --batch-size 64
 
-# Smoke-test caching on 2 tasks, 3 demos each:
-uv run python -m keeper.data.cache \
-  --root /media/$USER/SSD/libero \
-  --out /tmp/keeper_cache_smoke \
-  --suites libero_spatial --max-tasks 2 --max-demos 3
-
-# Compute action quantiles and all-4-field proprio stats.json only (no SmolVLM forward passes):
+# Fit train-only stats.json on libero_90 (reuses cached tokens for vlm_mean/vlm_std, zero GPU encode):
 uv run python -m keeper.data.cache \
   --root /media/$USER/SSD/libero \
   --out /media/$USER/SSD/cache_smolvlm256m \
   --suites libero_90 --stats-only
 
-# Re-run to resume after an interruption (skips completed tasks; pass --overwrite to rebuild):
+# Or do both in one pass (cache all suites, fit stats.json strictly on libero_90):
 uv run python -m keeper.data.cache \
   --root /media/$USER/SSD/libero \
   --out /media/$USER/SSD/cache_smolvlm256m \
-  --suites all --batch-size 64
+  --suites all --stats-suites libero_90
+
+# Smoke-test caching on 2 tasks, 3 episodes each:
+uv run python -m keeper.data.cache \
+  --root /media/$USER/SSD/libero \
+  --out /tmp/keeper_cache_smoke \
+  --suites libero_spatial --max-tasks 2 --max-episodes 3
 ```
 
 ---
 
-## 6. Loading training windows from Python (`LiberoWindowDataset`)
+## 6. Loading single-source and mixture datasets from Python (`build_datasets`)
 
-Until `keeper.train` lands, you can test data loading directly against your downloaded HDF5s or token cache:
+Until `keeper.train` lands, you can test single-source or weighted mixture loading directly via [`build_datasets`](../keeper/data/datasets.py):
 
 ```bash
 uv run python -c '
-from keeper.data.config import LiberoDataConfig
-from keeper.data.datasets import LiberoWindowDataset
+from keeper.data.datasets import build_datasets, compute_train_stats
+from keeper.data.sources.libero.config import LiberoDataConfig
 
-# Stage-1 style: cached tokens, all 4 proprio fields (15-D), true 20 Hz (filter_noops=False)
+# Single source: train on libero_90 + libero_spatial (with 10% random per-task holdout) and validate on libero_10
 cfg = LiberoDataConfig(
     root="/media/$USER/SSD/libero",
     cache="/media/$USER/SSD/cache_smolvlm256m",
-    suites=["libero_spatial"],
-    val_suites=[],
+    suites=["libero_90", "libero_spatial"],
+    val_suites=["libero_10"],
     val_fraction=0.1,
+    val_split_seed=0,
     use_cache=True,
 )
-ds = LiberoWindowDataset(cfg, num_frames=8, split="train")
-sample = ds[0]
-print("windows:", len(ds), "| prompt:", sample["prompt"])
+stats = compute_train_stats(cfg)                              # strictly train-only (no heldout or libero_10)
+train_ds, val_datasets = build_datasets(cfg, num_frames=8, stats=stats)
+sample = train_ds[0]
+print("train windows:", len(train_ds), "| val splits:", {k: len(v) for k, v in val_datasets.items()})
+print("meta   :", sample["source"], sample["subset"], sample["task"], sample["episode"])
 print("visual :", tuple(sample["obs"]["visual"].shape), sample["obs"]["visual"].dtype)
-print("proprio:", tuple(sample["obs"]["proprio"].shape))
-print("action :", tuple(sample["action"].shape))
-ds.close()
+print("proprio:", tuple(sample["obs"]["proprio"].shape), "| action:", tuple(sample["action"].shape))
+train_ds.close()
+for v in val_datasets.values():
+    v.close()
 '
 ```
 
-To test Stage-2 policy-style loading on the **exact same `stride=1` cache** (no re-caching), set `filter_noops=True` and optionally choose a subset of `proprio_keys` such as `["ee_pos", "ee_ori", "gripper_states"]`.
+To train on a **weighted mixture** across suites or multiple dataset plugins, pass a `MixtureDataConfig` (`keeper/data/config.py`) to the exact same `build_datasets(mix_cfg, num_frames=...)` call. To test Stage-2 policy-style loading on the exact same `stride=1` cache without re-caching, set `filter_noops=True` and select any subset of `proprio_keys`.
