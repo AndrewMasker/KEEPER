@@ -30,7 +30,7 @@ from keeper.perf import (
     resolve_perf,
 )
 from keeper.progress import Progress, fmt_rate, fmt_time, stage
-from keeper.registry import build_data_source, build_model, get_suite
+from keeper.registry import build_data_source, build_encoder, build_model, get_suite
 from keeper.runs import (
     load_checkpoint,
     load_model_state,
@@ -60,13 +60,13 @@ def test_config_schema_module_stays_torch_free():
 
 def test_perf_schemas_validate_values_and_reject_unknown_keys():
     """PerfSettings / TrainPerfSettings validate allowed values and fail loudly on unknown keys via OmegaConf."""
-    from keeper.encoders.config import SmolVLMConfig
+    from keeper.encoders.smolvlm.config import SmolVLMConfig
 
     register_schemas()
     cs = ConfigStore.instance()
     assert cs.load("perf_schema.yaml").node == OmegaConf.structured(PerfSettings)
     assert cs.load("train_perf_schema.yaml").node == OmegaConf.structured(TrainPerfSettings)
-    assert cs.load("smolvlm_schema.yaml").node == OmegaConf.structured(SmolVLMConfig)
+    assert cs.load("encoder/smolvlm_schema.yaml").node == OmegaConf.structured(SmolVLMConfig)
 
     cfg = OmegaConf.structured(TrainPerfSettings)
     assert cfg.precision == "auto" and cfg.fused_optimizer == "auto"
@@ -219,19 +219,33 @@ def test_registry_validates_names_rejects_library_packages_and_loads_components(
         build_data_source({"name": "nonexistent_xyz"})
     with pytest.raises(KeyError, match="non-empty string 'name'"):
         build_data_source({})
+    with pytest.raises(KeyError, match="not a valid component name"):
+        build_encoder({"name": "smolvlm.model"})                   # dotted traversal rejected
+    with pytest.raises(KeyError, match="no keeper.encoders.nonexistent_xyz"):
+        build_encoder({"name": "nonexistent_xyz"})
+    with pytest.raises(KeyError, match="has no build\\(\\)"):
+        build_encoder({"name": "base"})                            # protocol module is not an encoder plugin
+    with pytest.raises(KeyError, match="has no build\\(\\)"):
+        build_encoder({"name": "config"})                          # base config module is not an encoder plugin
+    with pytest.raises(KeyError, match="non-empty string 'name'"):
+        build_encoder({})
 
-    # Dynamically inject a fake model, data source, and suite module to test the happy path cleanly.
+    # Dynamically inject a fake model, encoder, data source, and suite module to test the happy path cleanly.
     fake_model_mod = types.ModuleType("keeper.models._fake_test_model")
     fake_model_mod.build = lambda cfg: ("built", cfg["width"])
+    fake_encoder_mod = types.ModuleType("keeper.encoders._fake_test_encoder")
+    fake_encoder_mod.build = lambda cfg: ("encoder", cfg["model_id"])
     fake_data_mod = types.ModuleType("keeper.data.sources._fake_test_source")
     fake_data_mod.build = lambda cfg: ("source", cfg["root"])
     fake_suite_mod = types.ModuleType("keeper.suites._fake_test_suite")
     fake_suite_mod.run = lambda cfg, model, device: {"ok": True}
     monkeypatch.setitem(sys.modules, "keeper.models._fake_test_model", fake_model_mod)
+    monkeypatch.setitem(sys.modules, "keeper.encoders._fake_test_encoder", fake_encoder_mod)
     monkeypatch.setitem(sys.modules, "keeper.data.sources._fake_test_source", fake_data_mod)
     monkeypatch.setitem(sys.modules, "keeper.suites._fake_test_suite", fake_suite_mod)
 
     assert build_model({"name": "_fake_test_model", "width": 32}) == ("built", 32)
+    assert build_encoder({"name": "_fake_test_encoder", "model_id": "fake/vlm"}) == ("encoder", "fake/vlm")
     assert build_data_source({"name": "_fake_test_source", "root": "/tmp/x"}) == ("source", "/tmp/x")
     assert get_suite("_fake_test_suite")(None, None, None) == {"ok": True}
 

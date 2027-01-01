@@ -2,7 +2,7 @@
 
 See docs/keeper_architecture.md (Section 3.2 & 3.7) and docs/keeper_training.md
 (Section 3 exit gate #3). Settings and defaults live once in ``SmolVLMConfig``
-(keeper/encoders/config.py).
+(keeper/encoders/smolvlm/config.py).
 
 How SmolVLM-256M is laid out inside HuggingFace ``transformers``
 ---------------------------------------------------------------
@@ -137,6 +137,8 @@ class SmolVLM(nn.Module):
             attribute (required when ``backbone`` is passed and ``cfg.load_text``).
     """
 
+    name: str = "smolvlm"                                               # matches plugin package keeper/encoders/smolvlm/
+
     def __init__(
         self,
         cfg: SmolVLMConfig | None = None,
@@ -171,6 +173,8 @@ class SmolVLM(nn.Module):
         patches_per_side = self.image_size // self.patch_size
         self.n_image_tokens = (patches_per_side // self.scale_factor) ** 2
         self.hidden_dim = int(text_cfg.hidden_size)                     # 576 for SmolVLM-256M
+        self.visual_dim = self.hidden_dim                               # projector outputs live in LLM input embedding space
+        self.text_dim = self.hidden_dim                                 # text_model hidden states width
         self.image_token_id = int(model_cfg.image_token_id)             # 49190 for SmolVLM-256M
         self.full_text_layers = int(text_cfg.num_hidden_layers)         # 30 for SmolLM2-135M
 

@@ -1,20 +1,22 @@
-"""Find a model, data source, or eval suite from its config ``name``: the name is the module's name.
+"""Find a model, encoder, data source, or eval suite from its config ``name``: the name is the module's name.
 
 Train, eval, caching, and dataset builders never branch on a component's name.
 They hand it to this module, which imports the module of that name and returns
 one function from it. There is no table to register in: the folder layout is
 the registry::
 
-    model.name: world_model  ->  keeper/models/world_model/        build(cfg) -> model
-    data.name:  libero       ->  keeper/data/sources/libero/       build(cfg) -> EpisodeSource
-    suite.name: diagnostics  ->  keeper/suites/diagnostics.py      run(cfg, model, device) -> results dict
+    model.name:   world_model  ->  keeper/models/world_model/      build(cfg) -> model
+    encoder.name: smolvlm      ->  keeper/encoders/smolvlm/        build(cfg) -> VLMEncoder
+    data.name:    libero       ->  keeper/data/sources/libero/     build(cfg) -> EpisodeSource
+    suite.name:   diagnostics  ->  keeper/suites/diagnostics.py    run(cfg, model, device) -> results dict
 
 To add a model, add a package under keeper/models/ whose ``__init__.py``
-exports ``build``; to add a dataset source, add a package under
-keeper/data/sources/ whose ``__init__.py`` exports ``build``; to add a suite,
-add a module under keeper/suites/ that defines ``run``. Library-only packages
-like keeper/models/blocks/ omit ``build`` so they cannot be instantiated as
-runnable models.
+exports ``build``; to add an encoder, add a package under keeper/encoders/
+whose ``__init__.py`` exports ``build``; to add a dataset source, add a package
+under keeper/data/sources/ whose ``__init__.py`` exports ``build``; to add a
+suite, add a module under keeper/suites/ that defines ``run``. Library-only
+modules/packages like keeper/models/blocks/ or keeper/encoders/base.py omit
+``build`` so they cannot be instantiated as runnable components.
 
 Only the module that is asked for gets imported, so naming one component does
 not pull in optional or heavy dependencies (such as HuggingFace, HDF5, or
@@ -54,6 +56,14 @@ def _load(package: str, name: str, attr: str) -> Any:
 def build_model(cfg: dict) -> Any:
     """Build the model named by ``cfg["name"]`` (the resolved ``model`` config group) with its ``build(cfg)``."""
     return _load("keeper.models", cfg["name"], "build")(cfg)
+
+
+def build_encoder(cfg: Any) -> Any:
+    """Build the ``VLMEncoder`` named by ``cfg["name"]`` (or ``cfg.name``) via ``keeper.encoders.<name>.build(cfg)``."""
+    name = cfg.get("name", "") if isinstance(cfg, Mapping) else getattr(cfg, "name", "")
+    if not isinstance(name, str) or not name:
+        raise KeyError("encoder config must specify a non-empty string 'name'")
+    return _load("keeper.encoders", name, "build")(cfg)
 
 
 def build_data_source(cfg: Any) -> Any:

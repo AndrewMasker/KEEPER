@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch import nn
 
-from keeper.encoders.smolvlm import (
+from keeper.encoders.smolvlm.model import (
     BOS_TOKEN,
     END_OF_UTTERANCE_TOKEN,
     FAKE_IMAGE_TOKEN,

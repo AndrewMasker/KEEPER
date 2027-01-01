@@ -1,30 +1,41 @@
 """Frozen multimodal foundation-model encoders for KEEPER.
 
-Contents:
-- ``config.py``: ``torch``-free ``SmolVLMConfig`` dataclass and ``SMOLVLM_MODEL_ID``.
-- ``smolvlm.py``: frozen ``SmolVLM`` wrapper around HuggingFace
-  ``SmolVLM-256M-Instruct`` (SigLIP vision + 4x4 pixel-shuffle connector +
-  SmolLM2-135M text backbone) and pure-PyTorch ``preprocess_smolvlm_images``.
+Encoder plugins live under ``keeper/encoders/<name>/`` and implement the
+``VLMEncoder`` protocol (loaded dynamically by ``keeper.registry.build_encoder``):
+
+- ``base.py``: ``torch``-free ``VLMEncoder`` protocol
+- ``config.py``: ``torch``-free ``BaseEncoderConfig`` dataclass
+- ``smolvlm/``: default frozen ``SmolVLM-256M-Instruct`` plugin
 """
 
 from typing import Any
 
 __all__ = [
+    "BaseEncoderConfig",
     "SMOLVLM_MODEL_ID",
     "SmolVLM",
     "SmolVLMConfig",
+    "VLMEncoder",
     "preprocess_smolvlm_images",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily re-export public symbols so ``keeper.encoders.config`` stays torch-free and ``python -m keeper.encoders.smolvlm`` runs cleanly."""
-    if name in ("SMOLVLM_MODEL_ID", "SmolVLMConfig"):
+    """Lazily re-export public symbols so ``base`` and ``config`` imports stay torch-free."""
+    if name == "VLMEncoder":
+        from . import base
+
+        return base.VLMEncoder
+    if name == "BaseEncoderConfig":
         from . import config
 
-        return getattr(config, name)
-    if name in ("SmolVLM", "preprocess_smolvlm_images"):
-        from . import smolvlm
+        return config.BaseEncoderConfig
+    if name in ("SMOLVLM_MODEL_ID", "SmolVLMConfig"):
+        from .smolvlm import config as smolvlm_config
 
-        return getattr(smolvlm, name)
+        return getattr(smolvlm_config, name)
+    if name in ("SmolVLM", "preprocess_smolvlm_images"):
+        from .smolvlm import model as smolvlm_model
+
+        return getattr(smolvlm_model, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

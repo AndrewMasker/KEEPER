@@ -21,8 +21,8 @@ from omegaconf.errors import ConfigKeyError, ValidationError
 from PIL import Image
 from torch import nn
 
-from keeper.encoders import SmolVLM, SmolVLMConfig, preprocess_smolvlm_images
-from keeper.encoders.smolvlm import main as smolvlm_cli_main
+from keeper.encoders import BaseEncoderConfig, SmolVLM, SmolVLMConfig, VLMEncoder, preprocess_smolvlm_images
+from keeper.encoders.smolvlm.model import main as smolvlm_cli_main
 from keeper.runs import load_checkpoint, save_checkpoint
 from tests.conftest import FakeSmolVLMBackbone, FakeSmolVLMTokenizer
 
@@ -31,19 +31,27 @@ from tests.conftest import FakeSmolVLMBackbone, FakeSmolVLMTokenizer
 
 
 def test_smolvlm_config_stays_torch_free_and_validates():
-    """keeper.encoders.config never imports torch, validates text_layers/flags, and from_config rejects unknown keys."""
+    """Encoder base/config/smolvlm.config never import torch, validate fields, and from_config rejects unknown keys."""
     code = (
         "import sys; "
+        "import keeper.encoders.base; "
         "import keeper.encoders.config; "
-        "assert 'torch' not in sys.modules, 'torch was imported by keeper.encoders.config'"
+        "import keeper.encoders.smolvlm.config; "
+        "assert 'torch' not in sys.modules, 'torch was imported by encoder schema/base modules'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
 
     # Valid defaults and multi-layer configs construct cleanly.
     default_cfg = SmolVLMConfig()
+    assert isinstance(default_cfg, BaseEncoderConfig)
+    assert default_cfg.name == "smolvlm"
     assert default_cfg.text_layers == [15] and default_cfg.load_lm_head is False
 
+    with pytest.raises(ValueError, match="SmolVLMConfig.name"):
+        SmolVLMConfig(name="other")
+    with pytest.raises(ValueError, match="encoder.name"):
+        BaseEncoderConfig(name="", model_id="m", text_layers=[1])
     with pytest.raises(ValueError, match="model_id"):
         SmolVLMConfig(model_id="")
     with pytest.raises(ValueError, match="at least one"):
@@ -106,10 +114,13 @@ def test_preprocess_smolvlm_images_rejects_invalid_inputs():
 
 
 def test_smolvlm_stays_frozen_and_in_eval_mode(fake_smolvlm_parts):
-    """Every SmolVLM parameter has requires_grad=False and parent .train(True) cannot toggle eval mode."""
+    """Every SmolVLM parameter has requires_grad=False, implements VLMEncoder, and stays in eval mode."""
     backbone, tok = fake_smolvlm_parts
     vlm = SmolVLM(SmolVLMConfig(text_layers=[3]), backbone=backbone, tokenizer=tok)
 
+    assert isinstance(vlm, VLMEncoder)
+    assert vlm.name == "smolvlm"
+    assert vlm.visual_dim == vlm.hidden_dim and vlm.text_dim == vlm.hidden_dim
     assert all(not p.requires_grad for p in vlm.parameters())
     assert vlm.training is False
     vlm.train(True)                                                 # must be ignored

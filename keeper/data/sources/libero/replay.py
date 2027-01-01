@@ -37,7 +37,10 @@ def _ensure_libero_config() -> None:
     config_file = config_dir / "config.yaml"
     if config_file.is_file():
         return
-    spec = importlib.util.find_spec("libero")                     # inspect package location without importing libero
+    try:
+        spec = importlib.util.find_spec("libero")                 # inspect package location without importing libero
+    except ValueError:                                            # injected stub in sys.modules with __spec__=None
+        return
     if spec is None or not spec.submodule_search_locations:
         return                                                    # let the subsequent import raise ModuleNotFoundError
     root = Path(next(iter(spec.submodule_search_locations))).resolve() / "libero"
