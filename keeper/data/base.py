@@ -138,9 +138,10 @@ def derive_split_seed(base_seed: int, *parts: object) -> int:
     processes, Python versions, and operating systems, and keeps each task's
     train/val partition invariant to which *other* tasks or subsets are loaded.
     """
-    payload = "|".join([str(base_seed), *(str(p) for p in parts)]).encode("utf-8")
-    digest = hashlib.blake2b(payload, digest_size=8).digest()
-    return int.from_bytes(digest, "little")
+    # Hash the pipe-delimited identity tuple into 8 bytes so seeds are reproducible across runs and OSes.
+    payload = "|".join([str(base_seed), *(str(p) for p in parts)]).encode("utf-8")  # canonical UTF-8 key
+    digest = hashlib.blake2b(payload, digest_size=8).digest()                       # 64-bit cryptographic digest (unsalted)
+    return int.from_bytes(digest, "little")                                         # unsigned 64-bit int for NumPy Generator
 
 
 def split_episodes_by_task(
@@ -157,32 +158,34 @@ def split_episodes_by_task(
     without replacement using a per-task BLAKE2b seed derived from ``seed``.
     Original episode order is preserved within each returned split.
     """
-    if not 0.0 <= val_fraction < 1.0:
+    if not 0.0 <= val_fraction < 1.0:                                               # guard invalid or 100%-val split fractions
         raise ValueError(f"val_fraction must be in [0, 1); got {val_fraction}")
-    if val_fraction == 0.0 or not episodes:
+    if val_fraction == 0.0 or not episodes:                                         # fast path: keep everything in train
         return list(episodes), []
 
-    groups: dict[tuple[str, str, str], list[EpisodeMeta]] = {}
+    # Group episodes by (source, subset, task) while preserving first-seen task and episode order.
+    groups: dict[tuple[str, str, str], list[EpisodeMeta]] = {}                      # insertion-ordered map of task -> episodes
     for ep in episodes:
-        key = (ep.source, ep.subset, ep.task)
-        groups.setdefault(key, []).append(ep)
+        key = (ep.source, ep.subset, ep.task)                                       # globally unique task identity
+        groups.setdefault(key, []).append(ep)                                       # append in original discovery order
 
-    train_out: list[EpisodeMeta] = []
-    val_out: list[EpisodeMeta] = []
+    # Sample held-out episodes independently per task using a BLAKE2b-derived RNG so adding other tasks never shifts a split.
+    train_out: list[EpisodeMeta] = []                                               # accumulated training episodes
+    val_out: list[EpisodeMeta] = []                                                 # accumulated held-out validation episodes
     for (source, subset, task), group in groups.items():
-        n = len(group)
-        n_val = max(1, int(round(n * val_fraction))) if n >= 2 else 0
-        if n_val == 0:
+        n = len(group)                                                              # total episodes available for this task
+        n_val = max(1, int(round(n * val_fraction))) if n >= 2 else 0               # need >= 2 episodes to keep at least 1 in train
+        if n_val == 0:                                                              # singleton task: keep the lone episode in train
             train_out.extend(group)
             continue
-        rng = np.random.default_rng(derive_split_seed(seed, source, subset, task))
-        perm = rng.permutation(n)                                 # random per-task order, invariant to other tasks
-        val_idx = set(int(i) for i in perm[:n_val])               # disjoint held-out indices
-        for idx, ep in enumerate(group):
+        rng = np.random.default_rng(derive_split_seed(seed, source, subset, task))  # deterministic per-task PRNG
+        perm = rng.permutation(n)                                                   # random per-task order, invariant to other tasks
+        val_idx = set(int(i) for i in perm[:n_val])                                 # disjoint held-out indices
+        for idx, ep in enumerate(group):                                            # walk in original order so both splits stay sorted
             if idx in val_idx:
-                val_out.append(ep)
+                val_out.append(ep)                                                  # assign to held-out val split
             else:
-                train_out.append(ep)
+                train_out.append(ep)                                                # assign to training split
     return train_out, val_out
 
 
@@ -199,28 +202,30 @@ def detect_noop_steps(actions: np.ndarray, eps: float = 1e-4) -> np.ndarray:
     **kept** (never treated as no-ops). For 1-D actions ``(T, 1)``, marks steps
     with ``|actions[t, 0]| < eps``.
     """
-    if actions.ndim != 2 or actions.shape[1] < 1:
+    if actions.ndim != 2 or actions.shape[1] < 1:                                   # require 2D (T, action_dim) array
         raise ValueError(f"expected 2D actions (T, action_dim >= 1), got shape {tuple(actions.shape)}")
-    t = actions.shape[0]
-    if t == 0:
+    t = actions.shape[0]                                                            # episode length T in env steps
+    if t == 0:                                                                      # empty trajectory -> empty mask
         return np.zeros((0,), dtype=bool)
-    if actions.shape[1] == 1:
-        return np.abs(actions[:, 0]) < eps
-    arm_still = np.max(np.abs(actions[:, :-1]), axis=-1) < eps    # (T,): near-zero non-gripper delta
-    gripper_same = np.ones((t,), dtype=bool)                      # step 0 has no previous gripper command
-    if t > 1:
-        gripper_same[1:] = np.abs(actions[1:, -1] - actions[:-1, -1]) < eps
-    return arm_still & gripper_same
+    if actions.shape[1] == 1:                                                       # 1-D action space has no separate gripper channel
+        return np.abs(actions[:, 0]) < eps                                          # (T,) bool: scalar action below threshold
+
+    # Multi-DOF manipulation: treat a step as a no-op only when the arm is still AND the gripper did not toggle.
+    arm_still = np.max(np.abs(actions[:, :-1]), axis=-1) < eps                      # (T,) bool: all non-gripper deltas within eps
+    gripper_same = np.ones((t,), dtype=bool)                                        # (T,) bool: step 0 has no prior gripper state
+    if t > 1:                                                                       # compare consecutive gripper commands for t >= 1
+        gripper_same[1:] = np.abs(actions[1:, -1] - actions[:-1, -1]) < eps         # (T - 1,) bool: gripper command unchanged
+    return arm_still & gripper_same                                                 # (T,) bool: True only if both arm and gripper idle
 
 
 def concat_proprio(parts: Mapping[str, np.ndarray], proprio_keys: Sequence[str]) -> np.ndarray:
     """Concatenate per-field proprio arrays in exact ``proprio_keys`` order -> ``(T, d_prop)`` float32."""
-    if not proprio_keys:
+    if not proprio_keys:                                                            # guard empty key list before np.concatenate
         raise ValueError("proprio_keys must be non-empty")
-    return np.concatenate([parts[k] for k in proprio_keys], axis=-1).astype(np.float32, copy=False)
+    return np.concatenate([parts[k] for k in proprio_keys], axis=-1).astype(np.float32, copy=False)  # (..., d_prop) float32
 
 
 def cache_file_for_episode(cache_root: str | Path, ep: EpisodeMeta) -> Path:
     """Resolve an episode's portable POSIX ``cache_rel_path`` under ``cache_root``."""
-    return Path(cache_root) / Path(*ep.cache_rel_path.split("/"))
+    return Path(cache_root) / Path(*ep.cache_rel_path.split("/"))                   # split POSIX slashes into OS-native Path segments
 

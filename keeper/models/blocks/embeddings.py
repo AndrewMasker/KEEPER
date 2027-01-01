@@ -56,18 +56,17 @@ class PatchPositionEmbedding(nn.Module):
         """Build the fixed sin-cos code, its projection and the modality embedding (see the class docstring)."""
         super().__init__()
 
-        # Fixed sin-cos code for the patch grid. As a buffer it moves with
-        # .to(device) and is saved in the state dict, but is never trained.
+        # Validate square patch count and register a fixed 2D sin-cos buffer (moves with .to(), never trained).
         if n_patches < 1:                                                               # must have at least one patch
             raise ValueError(f"n_patches must be a positive square number; got {n_patches}")
-        grid_size = int(math.isqrt(n_patches))                                          # patches per side
-        if grid_size**2 != n_patches:                                                   # not a square grid
+        grid_size = int(math.isqrt(n_patches))                                          # integer side length of the square grid
+        if grid_size**2 != n_patches:                                                   # reject non-square patch counts loudly
             raise ValueError(f"n_patches must be a positive square number; got {n_patches}")
-        self.register_buffer("pos_2d", make_2d_sincos(grid_size, grid_size, d_pos))     # (n_patches, d_pos)
+        self.register_buffer("pos_2d", make_2d_sincos(grid_size, grid_size, d_pos))     # (n_patches, d_pos) fixed row-major sin-cos grid
 
-        # No bias: mod_emb is the one constant added to every token.
-        self.pos_proj = nn.Linear(d_pos, d_out, bias=False)            # (n_patches, d_pos) -> (n_patches, d_out), no batch dim
-        self.mod_emb = nn.Parameter(torch.randn(1, 1, d_out) * 0.02)   # (1, 1, d_out): one small random vector for every patch
+        # Project fixed coordinates to d_out without a bias so mod_emb is the sole constant offset per patch.
+        self.pos_proj = nn.Linear(d_pos, d_out, bias=False)             # (n_patches, d_pos) -> (n_patches, d_out), no batch dim
+        self.mod_emb = nn.Parameter(torch.randn(1, 1, d_out) * 0.02)    # (1, 1, d_out): shared learned modality offset for every patch
 
     def forward(self) -> torch.Tensor:
         """The position tokens, (1, n_patches, d_out). Takes no input: they depend only on the grid.
@@ -75,7 +74,7 @@ class PatchPositionEmbedding(nn.Module):
         Callers add them to (B, n_patches, d_out) tokens, or ``expand`` them
         (and add per-camera embeddings) to use them as queries.
         """
-        return self.pos_proj(self.pos_2d) + self.mod_emb  # (n_patches, d_out) + (1, 1, d_out) -> (1, n_patches, d_out)
+        return self.pos_proj(self.pos_2d) + self.mod_emb                # (n_patches, d_out) + (1, 1, d_out) -> (1, n_patches, d_out)
 
 
 class VisualEmbedding(nn.Module):
@@ -108,11 +107,12 @@ class VisualEmbedding(nn.Module):
         n_viz must equal n_patches: the position tokens (1, n_patches, d_obs)
         are broadcast over the batch.
         """
+        # Validate rank and patch count before adding broadcastable (1, n_patches, d_obs) position tokens.
         if x.ndim != 3:                                                                          # fail loudly on accidental (B, 1, n_patches, d_viz) time slices
             raise ValueError(f"expected 3D visual input (B, n_patches, d_viz), got shape {tuple(x.shape)}")
         if x.shape[1] != self.n_patches:                                                         # fail loudly instead of broadcasting when n_viz == 1
             raise ValueError(f"expected {self.n_patches} visual tokens, got {x.shape[1]}")
-        return self.viz_proj(x) + self.position()                                                # what the patch shows + where it is and that it is visual
+        return self.viz_proj(x) + self.position()                                                # (B, n_patches, d_obs): appearance + 2D position + visual modality
 
 
 class Vec2TokensEmbedding(nn.Module):
@@ -143,11 +143,11 @@ class Vec2TokensEmbedding(nn.Module):
         super().__init__()
         if n_tokens < 1:                                                            # must emit at least one token
             raise ValueError(f"n_tokens must be >= 1; got {n_tokens}")
-        self.d_token = d_token                                                      # kept for the reshape in forward
-        self.n_tokens = n_tokens
+        self.d_token = d_token                                                      # per-token output width for reshape in forward
+        self.n_tokens = n_tokens                                                    # number of tokens emitted per flat vector
 
+        # Per-token learned offset gives each slot a distinct identity even when normalized input x is near zero.
         self.mod_emb = nn.Parameter(torch.randn(1, n_tokens, d_token) * 0.02)       # (1, n_tokens, d_token): per-token identity + modality offset
-
         self.vec_proj_stacked = nn.Linear(d_vec, d_token * n_tokens, bias=False)    # (B, d_vec) -> (B, n_tokens * d_token), all tokens side by side
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -158,4 +158,4 @@ class Vec2TokensEmbedding(nn.Module):
         """
         if x.ndim != 2:                                                             # fail loudly instead of silently squeezing (B, 1, d_vec)
             raise ValueError(f"expected 2D input (B, d_vec), got shape {tuple(x.shape)}")
-        return self.vec_proj_stacked(x).reshape(x.shape[0], self.n_tokens, self.d_token) + self.mod_emb  # (B, n_tokens, d_token)
+        return self.vec_proj_stacked(x).reshape(x.shape[0], self.n_tokens, self.d_token) + self.mod_emb  # (B, d_vec) -> (B, n_tokens, d_token) + identity offset

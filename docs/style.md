@@ -147,17 +147,17 @@ class Progress:
 
 ## 5. Comments
 
-Comments teach. They explain shapes, units and the reason behind a line, not just restate it.
+Comments teach. Andrew reads this code to learn how every piece works from top to bottom without having to reverse-engineer dense blocks of code. **Write thorough, line-by-line explanatory comments throughout all code**—do not leave multi-line stretches of uncommented logic, tensor math, training/eval loops, I/O, or control flow.
 
-### Trailing comments, aligned
+### Line-by-line trailing comments, aligned
 
-Most lines that do something worth explaining carry a trailing comment. **Within a function or block, trailing comments line up in one column**, set by the longest line in that block:
+Every meaningful executable line (tensor ops, indexing/slicing, branching, loop headers, helper calls, state updates, config wiring, I/O) carries an aligned trailing comment explaining what that step accomplishes, its shape/units, or why it is there. Only genuinely trivial boilerplate (like `super().__init__()`, `else:`, closing brackets, or a bare `return` whose value was just explained on the previous line) needs no comment. **Within a function or block, trailing comments line up in one column**, set by the longest line in that block:
 
 ```python
 run_dir = Path(run_dir)                        # accept a str too
 cfg = OmegaConf.load(run_dir / "config.yaml")  # the resolved config the run was trained with
 if overrides:                                  # command-line model.* / data.* changes
-    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
+    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))  # apply dotlist overrides cleanly
 ```
 
 - A new block or function may start a new column. A single very long line may overrun the column rather than pushing the whole block right.
@@ -167,7 +167,7 @@ if overrides:                                  # command-line model.* / data.* c
 
 ### Full-line comments
 
-Full sentences, capitalized, placed above the block they explain. Use them for the reasoning a trailing comment cannot hold:
+Full sentences, capitalized, placed above a multi-line block or tricky step to frame the big-picture goal or invariant before the line-by-line comments walk through the details:
 
 ```python
 # Explicit eps avoids PyTorch's dtype-dependent default (~7.8e-3 in bf16 vs ~1.2e-7 in fp32).
@@ -176,10 +176,12 @@ return nn.RMSNorm(d_K, eps=1e-6, elementwise_affine=False)
 
 ### What comments say
 
-- **Shapes** after every reshape, slice, concatenation or new tensor: `# (B, n_q, dim) -> (B, n_q, d_x_q)`.
-- **Units** where they change: `# un-standardize back to raw SmolVLM-256M projector scale`.
-- **Why**, especially for anything that looks odd: `# out of place, so the caller's tensor (and autograd) is untouched`.
-- Describe the code as it is. No `TODO`, `FIXME` or comments about planned code; plans go in `docs/`.
+- **What this step does in plain English**, especially in loops, orchestration, I/O, and branching: `# skip already-completed batches when resuming mid-epoch`.
+- **Shapes and dtypes** after every reshape, slice, concatenation, reduction, or new tensor: `# (B, n_q, dim) -> (B, n_q, d_x_q)`.
+- **Units** wherever a value crosses a boundary: `# un-standardize back to raw SmolVLM-256M projector scale`.
+- **Why**, especially for anything that looks subtle or non-obvious: `# out of place, so the caller's tensor (and autograd) is untouched`.
+- Describe the code as it is. No `TODO`, `FIXME`, or comments about planned code; plans go in `docs/`.
+- Never copy a config default value into a comment (see `AGENTS.md`).
 
 ### Lint suppressions
 

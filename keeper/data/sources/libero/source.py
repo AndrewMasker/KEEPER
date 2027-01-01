@@ -79,47 +79,51 @@ def orient_libero_frame(img: np.ndarray, *, flip_vertical: bool = True) -> np.nd
     Returns a contiguous array so PyTorch ``torch.from_numpy`` never sees
     negative strides.
     """
-    if img.ndim < 3 or img.shape[-1] != 3:
+    # Validate RGB channel layout before flipping MuJoCo's OpenGL bottom-row-first frames.
+    if img.ndim < 3 or img.shape[-1] != 3:                        # accept single (H, W, 3) or batched (..., H, W, 3)
         raise ValueError(f"expected RGB array with shape (..., H, W, 3), got {tuple(img.shape)}")
-    if not flip_vertical:
-        return np.ascontiguousarray(img)
-    return np.ascontiguousarray(img[..., ::-1, :, :])             # flip height only: upright, un-mirrored
+    if not flip_vertical:                                         # allow disabling flip for diagnostics or pre-flipped fixtures
+        return np.ascontiguousarray(img)                          # contiguous copy guarantees positive strides for PyTorch
+    return np.ascontiguousarray(img[..., ::-1, :, :])             # flip height axis only (upright, un-mirrored) and make contiguous
 
 
 def parse_task_prompt(hdf5_path: Path, h5_file: h5py.File | None = None) -> str:
     """Extract the natural-language task instruction from HDF5 ``problem_info`` or the filename."""
-    if h5_file is not None and "data" in h5_file:
-        raw_info = h5_file["data"].attrs.get("problem_info")
-        if raw_info is not None:
-            text = raw_info.decode("utf-8") if isinstance(raw_info, (bytes, bytearray)) else str(raw_info)
+    # Prefer the exact natural-language instruction stored in HDF5 problem_info JSON metadata.
+    if h5_file is not None and "data" in h5_file:                 # standard LIBERO files store metadata attrs on the 'data' group
+        raw_info = h5_file["data"].attrs.get("problem_info")      # JSON blob written by robosuite/LIBERO when recording demos
+        if raw_info is not None:                                  # decode bytes or str attribute into JSON text
+            text = raw_info.decode("utf-8") if isinstance(raw_info, (bytes, bytearray)) else str(raw_info)  # h5py may return bytes
             try:
-                parsed = json.loads(text)
-                instr = parsed.get("language_instruction")
-                if isinstance(instr, str) and instr.strip():
-                    return instr.strip()
-            except json.JSONDecodeError:
+                parsed = json.loads(text)                         # deserialize {"language_instruction": ..., ...}
+                instr = parsed.get("language_instruction")        # exact BDDL language prompt for this task
+                if isinstance(instr, str) and instr.strip():      # use non-empty instruction verbatim
+                    return instr.strip()                          # trim surrounding whitespace
+            except json.JSONDecodeError:                          # malformed JSON attribute in custom/legacy HDF5 files
                 pass                                              # fall back to filename parsing below
 
-    stem = hdf5_path.stem
-    if stem.endswith("_demo"):                                    # standard LIBERO suffix
-        stem = stem[: -len("_demo")]
-    stem = _SCENE_PREFIX_RE.sub("", stem)                         # strip KITCHEN_SCENE3_ / STUDY_SCENE1_ prefixes
-    return stem.replace("_", " ").strip()
+    # Fall back to deriving the prompt from the LIBERO HDF5 filename convention.
+    stem = hdf5_path.stem                                         # filename without ".hdf5"
+    if stem.endswith("_demo"):                                    # strip standard LIBERO demonstration suffix
+        stem = stem[: -len("_demo")]                              # remove trailing "_demo"
+    stem = _SCENE_PREFIX_RE.sub("", stem)                         # strip scene prefixes like KITCHEN_SCENE3_ or STUDY_SCENE1_
+    return stem.replace("_", " ").strip()                         # convert snake_case task slug to natural-language words
 
 
 def task_name_from_path(hdf5_path: Path) -> str:
     """Canonical task identifier from a LIBERO HDF5 filename (stem without trailing ``_demo``)."""
-    stem = hdf5_path.stem
-    return stem[: -len("_demo")] if stem.endswith("_demo") else stem
+    stem = hdf5_path.stem                                         # filename without ".hdf5"
+    return stem[: -len("_demo")] if stem.endswith("_demo") else stem  # matches LIBERO BDDL filename stem
 
 
 def list_demo_keys(h5_file: h5py.File) -> list[str]:
     """Return all ``demo_*`` keys inside ``h5_file['data']`` sorted numerically (``demo_0``, ``demo_1``, ...)."""
-    if "data" not in h5_file:
+    if "data" not in h5_file:                                     # verify standard LIBERO top-level group exists
         raise KeyError(f"HDF5 file {h5_file.filename!r} has no top-level 'data' group")
-    keys = [k for k in h5_file["data"].keys() if _DEMO_KEY_RE.match(k)]
-    if not keys:
+    keys = [k for k in h5_file["data"].keys() if _DEMO_KEY_RE.match(k)]  # ignore non-demo metadata keys under 'data'
+    if not keys:                                                  # fail loudly on empty or corrupted task HDF5 files
         raise ValueError(f"HDF5 file {h5_file.filename!r} contains no demo_* groups under 'data'")
+    # Sort by parsed integer index so demo_2 comes before demo_10 (not lexicographical order).
     return sorted(keys, key=lambda k: int(_DEMO_KEY_RE.match(k).group(1)))  # type: ignore[union-attr]
 
 
@@ -130,26 +134,28 @@ def discover_task_files(
     max_tasks: int | None = None,
 ) -> list[TaskFileInfo]:
     """Discover LIBERO ``*.hdf5`` task files under ``<root>/<suite>/`` in deterministic sorted order."""
-    root_path = Path(root)
-    if not root_path.exists():
+    # Validate root directory before scanning per-suite subfolders.
+    root_path = Path(root)                                        # accept str or Path
+    if not root_path.exists():                                    # fail fast with a clear message if data root is unmounted/missing
         raise FileNotFoundError(f"LIBERO data root does not exist: {root_path}")
 
-    found: list[TaskFileInfo] = []
-    for suite in suites:
-        suite_dir = root_path / suite
-        if not suite_dir.is_dir():
+    # Walk each requested suite folder in sorted order and read its language prompt once.
+    found: list[TaskFileInfo] = []                                # discovered task file records across all requested suites
+    for suite in suites:                                          # preserve caller's suite ordering
+        suite_dir = root_path / suite                             # expected layout: <root>/<suite>/*_demo.hdf5
+        if not suite_dir.is_dir():                                # guide user to keeper.download if suite folder is missing
             raise FileNotFoundError(f"missing LIBERO suite directory: {suite_dir} "
                                     f"(download with `uv run python -m keeper.download --suites {suite} --out {root_path}`)")
-        files = sorted(p for p in suite_dir.iterdir() if p.is_file() and p.suffix == ".hdf5")
-        if not files:
+        files = sorted(p for p in suite_dir.iterdir() if p.is_file() and p.suffix == ".hdf5")  # deterministic task ordering
+        if not files:                                             # empty suite folder indicates incomplete download
             raise FileNotFoundError(f"no .hdf5 files found in {suite_dir}")
-        if max_tasks is not None:
-            files = files[:max_tasks]
-        for path in files:
-            with h5py.File(path, "r") as f:
-                prompt = parse_task_prompt(path, f)
+        if max_tasks is not None:                                 # optionally cap tasks per suite for fast smoke tests
+            files = files[:max_tasks]                             # keep first max_tasks sorted files
+        for path in files:                                        # open each file briefly just to read its prompt metadata
+            with h5py.File(path, "r") as f:                       # read-only handle closed immediately after prompt lookup
+                prompt = parse_task_prompt(path, f)               # prefer problem_info JSON; fall back to filename
             rel_path = path.relative_to(root_path).as_posix()     # POSIX relative path for cross-OS SSD portability
-            found.append(TaskFileInfo(
+            found.append(TaskFileInfo(                            # record discovered task descriptor
                 suite=suite,
                 task=task_name_from_path(path),
                 rel_path=rel_path,
@@ -165,18 +171,19 @@ def extract_proprio_parts(
     indices: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Read each requested proprioception field from ``obs_group`` as ``(T, d)`` float32, failing loudly if missing."""
-    available = sorted(obs_group.keys())
-    parts: dict[str, np.ndarray] = {}
-    for key in proprio_keys:
-        if key not in obs_group:
+    # Read and validate each requested proprioception channel as a 2D float32 time series.
+    available = sorted(obs_group.keys())                          # snapshot available keys for clear KeyError diagnostics
+    parts: dict[str, np.ndarray] = {}                             # {proprio_key: (T, d_k) float32} in raw physical units
+    for key in proprio_keys:                                      # preserve requested key order
+        if key not in obs_group:                                  # never silently zero-fill missing proprioception fields
             raise KeyError(f"missing proprioception key {key!r} in HDF5 obs group; available keys: {available}")
-        raw = obs_group[key][()] if indices is None else obs_group[key][indices]
-        arr = np.asarray(raw, dtype=np.float32)
-        if arr.ndim == 1:                                         # promote scalar per-step series to (T, 1)
-            arr = arr[:, None]
-        if arr.ndim != 2:
+        raw = obs_group[key][()] if indices is None else obs_group[key][indices]  # full episode or fancy-indexed step subset
+        arr = np.asarray(raw, dtype=np.float32)                   # standardize float64/float32 HDF5 storage to float32
+        if arr.ndim == 1:                                         # promote scalar per-step series (T,) to (T, 1)
+            arr = arr[:, None]                                    # (T,) -> (T, 1) so concat_proprio sees uniform 2D arrays
+        if arr.ndim != 2:                                         # reject image-like or malformed multi-dimensional fields
             raise ValueError(f"expected 2D proprio array for {key!r}, got shape {tuple(arr.shape)}")
-        parts[key] = arr
+        parts[key] = arr                                          # (T, d_k) float32 raw physical proprioception
     return parts
 
 
@@ -191,38 +198,41 @@ def read_demo(
     load_rgb: bool = True,
 ) -> EpisodeData:
     """Read one full demonstration directly from a LIBERO HDF5 file into an ``EpisodeData`` record."""
-    path = Path(hdf5_path)
-    resolved_suite = suite or path.parent.name
-    task = task_name_from_path(path)
-    with h5py.File(path, "r") as f:
-        if "data" not in f or demo_key not in f["data"]:
+    # Resolve suite/task identity and read trajectory arrays from the HDF5 demo group.
+    path = Path(hdf5_path)                                        # accept str or Path
+    resolved_suite = suite or path.parent.name                    # infer suite name from parent folder when omitted
+    task = task_name_from_path(path)                              # canonical task name without "_demo"
+    with h5py.File(path, "r") as f:                               # open single-shot read-only HDF5 handle
+        if "data" not in f or demo_key not in f["data"]:          # fail loudly if demo key does not exist
             raise KeyError(f"{path}: demo {demo_key!r} not found under 'data'")
-        prompt = parse_task_prompt(path, f)
-        grp = f["data"][demo_key]
-        obs = grp["obs"]
+        prompt = parse_task_prompt(path, f)                       # natural-language instruction for this task
+        grp = f["data"][demo_key]                                 # HDF5 group holding this demonstration
+        obs = grp["obs"]                                          # subgroup holding cameras and proprioception arrays
 
-        actions = np.asarray(grp["actions"][()], dtype=np.float32)         # (T, 7)
-        t = actions.shape[0]
-        proprio_parts = extract_proprio_parts(obs, proprio_keys)
-        proprio = concat_proprio(proprio_parts, proprio_keys)              # (T, d_prop)
-        dones = np.asarray(grp["dones"][()], dtype=bool) if "dones" in grp else np.zeros((t,), dtype=bool)
-        rewards = np.asarray(grp["rewards"][()], dtype=np.float32) if "rewards" in grp else np.zeros((t,), dtype=np.float32)
-        extra: dict[str, Any] = {}
-        if "states" in grp:
-            extra["states"] = np.asarray(grp["states"][()], dtype=np.float64)
+        actions = np.asarray(grp["actions"][()], dtype=np.float32)         # (T, 7) raw OSC_POSE env commands in [-1, 1]
+        t = actions.shape[0]                                               # episode length in raw control steps
+        proprio_parts = extract_proprio_parts(obs, proprio_keys)           # {key: (T, d_k) float32} in raw physical units
+        proprio = concat_proprio(proprio_parts, proprio_keys)              # (T, d_prop) float32 concatenated proprio vector
+        dones = np.asarray(grp["dones"][()], dtype=bool) if "dones" in grp else np.zeros((t,), dtype=bool)  # (T,) termination flags
+        rewards = np.asarray(grp["rewards"][()], dtype=np.float32) if "rewards" in grp else np.zeros((t,), dtype=np.float32)  # (T,) sparse rewards
+        extra: dict[str, Any] = {}                                         # source-specific fields (e.g. MuJoCo sim states)
+        if "states" in grp:                                                # saved MuJoCo qpos/qvel states for deterministic replay
+            extra["states"] = np.asarray(grp["states"][()], dtype=np.float64)  # (T, d_state) float64 MuJoCo physics precision
 
-        rgb: np.ndarray | None = None
-        if load_rgb:
-            cam_arrays = []
-            for cam in cameras:
-                h5_key = CAMERA_HDF5_KEYS[cam]
-                if h5_key not in obs:
+        # Optionally load camera RGB streams, correct OpenGL inversion, and stack along the camera axis.
+        rgb: np.ndarray | None = None                                      # stays None when caller skips pixel loading
+        if load_rgb:                                                       # read raw camera frames only when requested
+            cam_arrays = []                                                # list of (T, H, W, 3) uint8 arrays per camera
+            for cam in cameras:                                            # iterate in caller's camera order
+                h5_key = CAMERA_HDF5_KEYS[cam]                             # map logical camera name to LIBERO HDF5 key
+                if h5_key not in obs:                                      # fail loudly if expected camera stream is absent
                     raise KeyError(f"{path}/{demo_key}: missing camera key {h5_key!r}; available: {sorted(obs.keys())}")
-                frames = np.asarray(obs[h5_key][()], dtype=np.uint8)       # (T, H, W, 3) raw OpenGL orientation
-                cam_arrays.append(orient_libero_frame(frames, flip_vertical=flip_vertical))
+                frames = np.asarray(obs[h5_key][()], dtype=np.uint8)       # (T, H, W, 3) uint8 raw OpenGL orientation
+                cam_arrays.append(orient_libero_frame(frames, flip_vertical=flip_vertical))  # flip upright & un-mirrored
             rgb = np.stack(cam_arrays, axis=1)                             # (T, n_cam, H, W, 3) uint8 upright
 
-    meta = EpisodeMeta(
+    # Package metadata and loaded trajectory arrays into the canonical EpisodeData record.
+    meta = EpisodeMeta(                                           # portable episode descriptor for caches and datasets
         source="libero",
         subset=resolved_suite,
         task=task,
@@ -233,7 +243,7 @@ def read_demo(
         source_rel_path=f"{resolved_suite}/{path.name}",
         locator=path,
     )
-    return EpisodeData(
+    return EpisodeData(                                           # full in-memory episode bundle
         meta=meta,
         actions=actions,
         proprio=proprio,
@@ -253,41 +263,41 @@ class LiberoSource:
             ``LiberoDataConfig``.
     """
 
-    name: str = "libero"
-    control_hz: float = LIBERO_HZ
-    all_proprio_keys: tuple[str, ...] = DEFAULT_PROPRIO_KEYS
+    name: str = "libero"                                          # plugin identifier matching keeper/data/sources/libero/
+    control_hz: float = LIBERO_HZ                                 # native LIBERO simulation/control frequency in Hz
+    all_proprio_keys: tuple[str, ...] = DEFAULT_PROPRIO_KEYS      # full set of LIBERO proprio keys for cache/stats schemas
 
     def __init__(self, cfg: LiberoDataConfig | Mapping[str, Any]):
         """Validate ``cfg``, resolve portable root path, and initialize empty per-worker handle cache."""
-        if not isinstance(cfg, LiberoDataConfig):
-            cfg = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(LiberoDataConfig), dict(cfg)))
-        self.cfg: LiberoDataConfig = cfg
-        self.root = resolve_data_path(cfg.root, ENV_DATA_ROOT, "data/libero")
+        if not isinstance(cfg, LiberoDataConfig):                 # validate plain dict / DictConfig strictly against schema
+            cfg = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(LiberoDataConfig), dict(cfg)))  # unknown keys raise
+        self.cfg: LiberoDataConfig = cfg                          # typed, validated LIBERO data config
+        self.root = resolve_data_path(cfg.root, ENV_DATA_ROOT, "data/libero")  # resolve config path / env var / repo fallback
         self._handles: dict[Path, h5py.File] = {}                 # lazily opened per worker; cleared on pickle
 
     def cache_attrs(self) -> dict[str, Any]:
         """Source-specific cache validity metadata written into cached token HDF5 files."""
-        return {"flip_vertical": bool(self.cfg.flip_vertical)}
+        return {"flip_vertical": bool(self.cfg.flip_vertical)}    # invalidate visual token cache if orientation flag changes
 
     def _open(self, path: Path) -> h5py.File:
         """Return a per-worker cached read-only ``h5py.File`` handle for ``path``."""
-        handle = self._handles.get(path)
-        if handle is None or not handle.id.valid:
-            handle = h5py.File(path, "r")
-            self._handles[path] = handle
+        handle = self._handles.get(path)                          # reuse open file handle to avoid repeated HDF5 open/close overhead
+        if handle is None or not handle.id.valid:                 # open on first access or if handle was previously closed
+            handle = h5py.File(path, "r")                         # read-only HDF5 handle private to this worker process
+            self._handles[path] = handle                          # cache for subsequent window reads from the same task file
         return handle
 
     def close(self) -> None:
         """Close any open LIBERO HDF5 file handles held by this worker."""
-        for h in self._handles.values():
-            if h.id.valid:
-                h.close()
-        self._handles.clear()
+        for h in self._handles.values():                          # iterate over every cached file handle
+            if h.id.valid:                                        # guard against double-closing an already closed handle
+                h.close()                                         # release OS file descriptor and HDF5 lock
+        self._handles.clear()                                     # empty cache so future reads re-open cleanly
 
     def __getstate__(self) -> dict[str, Any]:
         """Drop unpicklable HDF5 handles before spawning DataLoader workers."""
-        state = self.__dict__.copy()
-        state["_handles"] = {}
+        state = self.__dict__.copy()                              # shallow copy avoids mutating the parent process's handles
+        state["_handles"] = {}                                    # h5py.File cannot cross fork/spawn; each worker opens lazily
         return state
 
     def discover_episodes(
@@ -298,20 +308,22 @@ class LiberoSource:
         max_episodes_per_task: int | None = None,
     ) -> list[EpisodeMeta]:
         """Discover LIBERO demos under ``subsets`` (defaults to ``cfg.suites``) without loading RGB frames."""
-        active_suites = list(self.cfg.suites) if subsets is None else list(subsets)
-        task_cap = self.cfg.max_tasks if max_tasks is None else max_tasks
-        ep_cap = self.cfg.max_episodes_per_task if max_episodes_per_task is None else max_episodes_per_task
+        # Resolve effective suite list and optional task/episode caps from args or config.
+        active_suites = list(self.cfg.suites) if subsets is None else list(subsets)  # default to configured training suites
+        task_cap = self.cfg.max_tasks if max_tasks is None else max_tasks            # optional per-suite task cap
+        ep_cap = self.cfg.max_episodes_per_task if max_episodes_per_task is None else max_episodes_per_task  # per-task demo cap
 
-        task_files = discover_task_files(self.root, active_suites, max_tasks=task_cap)
-        episodes: list[EpisodeMeta] = []
-        for info in task_files:
-            with h5py.File(info.path, "r") as f:
-                demos = list_demo_keys(f)
-                if ep_cap is not None:
-                    demos = demos[:ep_cap]
-                for dk in demos:
-                    raw_len = int(f["data"][dk]["actions"].shape[0])
-                    episodes.append(EpisodeMeta(
+        # Scan HDF5 headers only (dataset shapes, not pixels) to build lightweight EpisodeMeta records.
+        task_files = discover_task_files(self.root, active_suites, max_tasks=task_cap)  # sorted task HDF5 files + prompts
+        episodes: list[EpisodeMeta] = []                                                # collected episode metadata records
+        for info in task_files:                                                         # inspect each task's demo_* groups
+            with h5py.File(info.path, "r") as f:                                        # short-lived handle; closed after metadata scan
+                demos = list_demo_keys(f)                                               # numerically sorted demo_0, demo_1, ...
+                if ep_cap is not None:                                                  # optionally cap demonstrations per task
+                    demos = demos[:ep_cap]                                              # retain first ep_cap demos deterministically
+                for dk in demos:                                                        # record one EpisodeMeta per demonstration
+                    raw_len = int(f["data"][dk]["actions"].shape[0])                    # read step count from HDF5 header without loading data
+                    episodes.append(EpisodeMeta(                                        # portable metadata used by datasets & token cache
                         source=self.name,
                         subset=info.suite,
                         task=info.task,
@@ -333,29 +345,30 @@ class LiberoSource:
         - Every suite in ``cfg.val_suites`` becomes its own named entry
           ``val_splits[suite]``.
         """
-        train_all = self.discover_episodes(subsets=self.cfg.suites)
-        train_eps, heldout_eps = split_episodes_by_task(
+        # Partition training suites per task with deterministic BLAKE2b seeds and add held-out val suites.
+        train_all = self.discover_episodes(subsets=self.cfg.suites)  # all demos in configured training suites
+        train_eps, heldout_eps = split_episodes_by_task(             # deterministic per-task train/val split
             train_all,
             val_fraction=self.cfg.val_fraction,
             seed=self.cfg.val_split_seed,
         )
-        val_splits: dict[str, list[EpisodeMeta]] = {}
-        if heldout_eps:
-            val_splits["train_heldout"] = heldout_eps
-        for vs in self.cfg.val_suites:
-            val_splits[vs] = self.discover_episodes(subsets=[vs])
+        val_splits: dict[str, list[EpisodeMeta]] = {}                # named validation splits evaluated separately
+        if heldout_eps:                                              # include in-distribution holdout only when val_fraction > 0
+            val_splits["train_heldout"] = heldout_eps                # held-out episodes from the training suites
+        for vs in self.cfg.val_suites:                               # discover each completely held-out evaluation suite
+            val_splits[vs] = self.discover_episodes(subsets=[vs])    # each val suite becomes its own reported metric group
         return train_eps, val_splits
 
     def _demo_group(self, ep: EpisodeMeta) -> h5py.Group:
         """Open ``ep``'s HDF5 file lazily and return its ``data/<episode_id>`` group."""
-        path = Path(ep.locator) if ep.locator is not None else self.root / Path(*ep.source_rel_path.split("/"))
-        return self._open(path)["data"][ep.episode_id]
+        path = Path(ep.locator) if ep.locator is not None else self.root / Path(*ep.source_rel_path.split("/"))  # portable path fallback
+        return self._open(path)["data"][ep.episode_id]            # look up demo group using worker's cached file handle
 
     def read_actions(self, ep: EpisodeMeta, indices: np.ndarray | None = None) -> np.ndarray:
         """Read raw 7-D ``OSC_POSE`` actions ``(len, 7)`` float32 for ``ep``."""
-        grp = self._demo_group(ep)
-        raw = grp["actions"][()] if indices is None else grp["actions"][indices]
-        return np.asarray(raw, dtype=np.float32)
+        grp = self._demo_group(ep)                                # cached HDF5 handle -> data/<demo_k>
+        raw = grp["actions"][()] if indices is None else grp["actions"][indices]  # full episode or selected window steps
+        return np.asarray(raw, dtype=np.float32)                  # (len, 7) float32 raw env actions in [-1, 1]
 
     def read_proprio(
         self,
@@ -364,8 +377,8 @@ class LiberoSource:
         indices: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Read requested LIBERO proprioception arrays as ``{key: (len, d_k) float32}``."""
-        obs_grp = self._demo_group(ep)["obs"]
-        return extract_proprio_parts(obs_grp, proprio_keys, indices=indices)
+        obs_grp = self._demo_group(ep)["obs"]                     # HDF5 obs subgroup holding proprioception streams
+        return extract_proprio_parts(obs_grp, proprio_keys, indices=indices)  # {key: (len, d_k) float32} raw physical units
 
     def read_rgb(
         self,
@@ -374,18 +387,19 @@ class LiberoSource:
         indices: np.ndarray | None = None,
     ) -> np.ndarray:
         """Read upright, un-mirrored RGB frames ``(len, n_cam, H, W, 3)`` uint8."""
-        obs_grp = self._demo_group(ep)["obs"]
-        cam_arrays = []
-        for cam in cameras:
-            if cam not in CAMERA_HDF5_KEYS:
+        # Read each camera's raw OpenGL frames, flip vertically to upright, and stack along axis 1.
+        obs_grp = self._demo_group(ep)["obs"]                     # HDF5 obs subgroup holding camera streams
+        cam_arrays = []                                           # list of upright (len, H, W, 3) uint8 arrays
+        for cam in cameras:                                       # preserve caller's camera ordering
+            if cam not in CAMERA_HDF5_KEYS:                       # fail loudly on unknown camera name
                 raise KeyError(f"unknown LIBERO camera {cam!r}; expected one of {tuple(CAMERA_HDF5_KEYS)}")
-            h5_key = CAMERA_HDF5_KEYS[cam]
-            if h5_key not in obs_grp:
+            h5_key = CAMERA_HDF5_KEYS[cam]                        # logical camera name -> LIBERO HDF5 dataset key
+            if h5_key not in obs_grp:                             # fail loudly if camera stream is missing from HDF5
                 raise KeyError(f"{ep.source_rel_path}/{ep.episode_id}: missing camera key {h5_key!r}")
-            raw = obs_grp[h5_key][()] if indices is None else obs_grp[h5_key][indices]
-            frames = np.asarray(raw, dtype=np.uint8)              # (T, H, W, 3) raw OpenGL orientation
-            cam_arrays.append(orient_libero_frame(frames, flip_vertical=self.cfg.flip_vertical))
-        return np.stack(cam_arrays, axis=1)                       # (T, n_cam, H, W, 3) uint8 upright
+            raw = obs_grp[h5_key][()] if indices is None else obs_grp[h5_key][indices]  # full episode or window indices
+            frames = np.asarray(raw, dtype=np.uint8)              # (len, H, W, 3) uint8 raw OpenGL bottom-row-first
+            cam_arrays.append(orient_libero_frame(frames, flip_vertical=self.cfg.flip_vertical))  # vertical flip -> upright
+        return np.stack(cam_arrays, axis=1)                       # (len, n_cam, H, W, 3) uint8 upright, un-mirrored
 
     def read_episode(
         self,
@@ -396,8 +410,8 @@ class LiberoSource:
         load_rgb: bool = True,
     ) -> EpisodeData:
         """Read one full LIBERO demonstration into an ``EpisodeData`` record."""
-        path = Path(ep.locator) if ep.locator is not None else self.root / Path(*ep.source_rel_path.split("/"))
-        return read_demo(
+        path = Path(ep.locator) if ep.locator is not None else self.root / Path(*ep.source_rel_path.split("/"))  # resolve local HDF5 path
+        return read_demo(                                         # delegate full-episode reading to pure HDF5 helper
             path,
             ep.episode_id,
             suite=ep.subset,
