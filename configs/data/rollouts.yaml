@@ -1,0 +1,6 @@
+# Stage-3 online rollout buffer data group.
+# Settings and defaults live in keeper/data/sources/rollouts/config.py (RolloutDataConfig).
+
+defaults:
+  - rollouts_schema
+  - _self_

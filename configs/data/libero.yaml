@@ -1,0 +1,8 @@
+# LIBERO HDF5 + offline VLM token cache data group.
+# Settings and defaults live in keeper/data/sources/libero/config.py (LiberoDataConfig).
+
+defaults:
+  - libero_schema
+  - _self_
+
+use_cache: true                      # Stage-1/2 default: train directly on offline cached VLM tokens

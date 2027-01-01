@@ -1,0 +1,6 @@
+# Perceiver HL-Gauss Value Tower plugin config group.
+# Settings and defaults live in keeper/models/values/vlm_value/config.py (VLMValueConfig).
+
+defaults:
+  - vlm_value_schema
+  - _self_

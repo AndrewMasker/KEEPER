@@ -1,0 +1,6 @@
+# Frozen SmolVLM encoder plugin config group.
+# Settings and defaults live in keeper/encoders/smolvlm/config.py (SmolVLMConfig).
+
+defaults:
+  - smolvlm_schema
+  - _self_

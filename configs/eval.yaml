@@ -1,0 +1,24 @@
+# Evaluation entry config for `uv run python -m keeper.eval`.
+# Settings and defaults live in keeper/config/schema.py (EvalSchema, PerfSettings).
+#
+# Examples:
+#   uv run python -m keeper.eval suite=wm_diagnostics run=runs/keeper_wm/...
+#   uv run python -m keeper.eval suite=value_diagnostics run=runs/keeper_value/...
+#   uv run python -m keeper.eval suite=rollout_eval wm_run=runs/wm/... policy_run=runs/pol/... value_run=runs/val/...
+
+defaults:
+  - eval_schema
+  - model: world_model
+  - data: libero
+  - encoder: smolvlm
+  - policy: mlp_policy
+  - value: vlm_value
+  - planner: rollout_ranking
+  - suite: wm_diagnostics
+  - override hydra/job_logging: disabled
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null

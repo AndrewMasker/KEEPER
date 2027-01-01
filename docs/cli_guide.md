@@ -1,13 +1,13 @@
 # CLI Guide
 
-Practical command-line recipes for everything implemented in **KEEPER** today: environment setup, downloading datasets, inspecting and replaying episodes, smoke-testing and inspecting SmolVLM hidden states, building namespaced offline SmolVLM token caches with train-only `stats.json`, and loading single-source or weighted mixture datasets.
+Practical command-line recipes for everything in **KEEPER**: environment setup, downloading datasets, inspecting and replaying episodes, smoke-testing SmolVLM, building offline VLM token caches with train-only `stats.json`, training Stage-1/2/3 models (`keeper.train`), and running offline diagnostics or online rollout evaluation (`keeper.eval`).
 
 All commands run from the repository root through `uv run`. Every setting and its default lives once in its `torch`-free dataclass (see [configs.md](configs.md)):
 
-- Runtime `perf.*`: [`keeper/config/schema.py`](../keeper/config/schema.py) (`PerfSettings`, `TrainPerfSettings`)
-- Frozen VLM encoders: [`keeper/encoders/config.py`](../keeper/encoders/config.py) (`BaseEncoderConfig`) & [`keeper/encoders/smolvlm/config.py`](../keeper/encoders/smolvlm/config.py) (`SmolVLMConfig`)
-- Dataset-agnostic data & mixtures: [`keeper/data/config.py`](../keeper/data/config.py) (`BaseDataConfig`, `MixtureDataConfig`)
-- LIBERO data source plugin: [`keeper/data/sources/libero/config.py`](../keeper/data/sources/libero/config.py) (`LiberoDataConfig`)
+- Runtime `perf.*`, `train.*`, and eval suites: [`keeper/config/schema.py`](../keeper/config/schema.py)
+- Frozen VLM encoders: [`keeper/encoders/config.py`](../keeper/encoders/config.py) & [`keeper/encoders/smolvlm/config.py`](../keeper/encoders/smolvlm/config.py)
+- Dataset sources & mixtures: [`keeper/data/config.py`](../keeper/data/config.py), [`keeper/data/sources/libero/config.py`](../keeper/data/sources/libero/config.py), [`keeper/data/sources/rollouts/config.py`](../keeper/data/sources/rollouts/config.py)
+- Models, policies, values, & planner: [`keeper/models/world_model/config.py`](../keeper/models/world_model/config.py), [`keeper/models/policies/base.py`](../keeper/models/policies/base.py), [`keeper/models/policy_train/config.py`](../keeper/models/policy_train/config.py), [`keeper/models/values/base.py`](../keeper/models/values/base.py), [`keeper/models/value_train/config.py`](../keeper/models/value_train/config.py), [`keeper/planning/config.py`](../keeper/planning/config.py)
 
 ---
 
@@ -222,16 +222,144 @@ uv run python -m keeper.data.cache \
 
 ---
 
-## 6. Loading single-source and mixture datasets from Python (`build_datasets`)
+## 6. Training (`keeper.train`)
 
-Until `keeper.train` lands, you can test single-source or weighted mixture loading directly via [`build_datasets`](../keeper/data/datasets.py):
+[`keeper/train.py`](../keeper/train.py) runs all three stages through Hydra (`configs/train.yaml`). Every run writes `config.yaml`, `stats.json`, `metrics.jsonl`, and atomic `checkpoints/{last,best}.pt` under `hydra.run.dir`. Pass `resume=<run_dir>` to resume an interrupted run cleanly.
+
+### Stage 1: Task-agnostic World Model
+
+```bash
+# Train WorldModel on cached libero_90 tokens, validating on libero_10:
+uv run python -m keeper.train \
+  model=world_model \
+  data=libero \
+  data.root=/media/$USER/SSD/libero \
+  data.cache=/media/$USER/SSD/cache_smolvlm256m \
+  data.suites='[libero_90]' \
+  data.val_suites='[libero_10]' \
+  data.use_cache=true
+
+# Resume an existing run:
+uv run python -m keeper.train resume=runs/world_model_20270101_120000
+```
+
+### Stage 2: Decoupled Policy and Value Head (on top of a frozen Stage-1 WM)
+
+Both Stage-2 runs point `model.wm_run` at a Stage-1 run directory. `keeper.train` automatically reuses `<wm_run>/stats.json`, freezes the Stage-1 `WorldModel`, and saves **only** `policy.*` or `value.*` weights in checkpoints—so you can train many policies and value heads on top of one world model:
+
+```bash
+# Stage 2a — Train any Policy plugin (swap policy=<your_policy> once implemented):
+uv run python -m keeper.train \
+  model=policy_train \
+  policy=mlp_policy \
+  model.wm_run=runs/<stage1_wm_run> \
+  data.suites='[libero_spatial,libero_object,libero_goal,libero_10]' \
+  data.val_fraction=0.1 \
+  data.filter_noops=true \
+  data.use_cache=true
+
+# Stage 2b — Train VLMValueHead (51-bin HL-Gauss + cross-task negatives):
+uv run python -m keeper.train \
+  model=value_train \
+  value=vlm_value \
+  model.wm_run=runs/<stage1_wm_run> \
+  data.suites='[libero_spatial,libero_object,libero_goal,libero_10]' \
+  data.val_fraction=0.1 \
+  data.use_cache=true
+```
+
+*Uncached on-the-fly training (`data.use_cache=false`):* Works across Stage 1 and Stage 2 without building a disk token cache. `keeper.train` automatically enables vision encoding (`model.load_encoder=true` in Stage 1; a single shared `model.encoder.load_vision=true` attached to the frozen WM in Stage 2 even if Stage 1 had no encoder) and estimates train-only `(vlm_mean, vlm_std)` online when absent from `stats.json`. Cached tokens (`use_cache=true`) remain much faster for full runs.
+
+---
+
+## 7. Evaluation & Stage-3 Online Rollout Collection (`keeper.eval`)
+
+[`keeper/eval.py`](../keeper/eval.py) dispatches three suites (`configs/eval.yaml`):
+
+```bash
+# 1. Offline Stage-1 WorldModel diagnostics (multi-horizon rollout MSE, copy baseline, RankMe, attn entropy):
+uv run python -m keeper.eval \
+  run=runs/<stage1_wm_run> \
+  suite=wm_diagnostics \
+  suite.vqa_prompt="Where is the robot gripper?"
+
+# 2. Offline Stage-2/3 Value calibration diagnostics (closed vs. open progress accuracy, goal-match AUC):
+uv run python -m keeper.eval \
+  run=runs/<stage2_value_run> \
+  suite=value_diagnostics
+
+# 3. Online closed-loop LIBERO rollout eval (shares one frozen SmolVLM in VRAM):
+uv run python -m keeper.eval \
+  suite=rollout_eval \
+  wm_run=runs/<stage1_wm_run> \
+  policy_run=runs/<stage2_policy_run> \
+  value_run=runs/<stage2_value_run> \
+  planner.n_samples=32 planner.horizon=8 \
+  suite.env_suite=libero_10 \
+  suite.episodes_per_task=5
+
+# Raw policy fast path (N=1 skips value scoring):
+uv run python -m keeper.eval \
+  suite=rollout_eval \
+  wm_run=runs/<stage1_wm_run> \
+  policy_run=runs/<stage2_policy_run> \
+  planner.n_samples=1 \
+  suite.env_suite=libero_10
+
+# Collect Stage-3 online rollout HDF5 episodes (and optional camera blackout test):
+uv run python -m keeper.eval \
+  suite=rollout_eval \
+  wm_run=runs/<stage1_wm_run> \
+  policy_run=runs/<stage2_policy_run> \
+  value_run=runs/<stage2_value_run> \
+  suite.save_rollouts_dir=data/rollouts_iter1 \
+  suite.blackout_camera=agentview suite.blackout_start_step=40 suite.blackout_steps=16
+```
+
+### Stage-3 online cache, DMC value refresh, and AWR policy update
+
+```bash
+# Cache newly collected online rollouts with the same vision-only encoder:
+uv run python -m keeper.data.cache \
+  --dataset rollouts \
+  --root data/rollouts_iter1 \
+  --out data/cache_rollouts_iter1 \
+  --no-stats
+
+# Stage 3a — Retrain ValueHead with DMC (or TD) on online rollouts (or a MixtureDataConfig with demos):
+uv run python -m keeper.train \
+  model=value_train \
+  model.wm_run=runs/<stage1_wm_run> \
+  model.target_mode=dmc \
+  data=rollouts \
+  data.root=data/rollouts_iter1 \
+  data.cache=data/cache_rollouts_iter1 \
+  data.use_cache=true
+
+# Stage 3b — AWR policy update using the Stage-3a ValueHead:
+uv run python -m keeper.train \
+  model=policy_train \
+  policy=mlp_policy \
+  model.wm_run=runs/<stage1_wm_run> \
+  model.value_run=runs/<stage3a_value_run> \
+  model.filter_success_only=true \
+  data=rollouts \
+  data.root=data/rollouts_iter1 \
+  data.cache=data/cache_rollouts_iter1 \
+  data.use_cache=true
+```
+
+---
+
+## 8. Loading single-source and mixture datasets from Python (`build_datasets`)
+
+To inspect or compose single-source or weighted mixture datasets directly in Python via [`build_datasets`](../keeper/data/datasets.py):
 
 ```bash
 uv run python -c '
 from keeper.data.datasets import build_datasets, compute_train_stats
 from keeper.data.sources.libero.config import LiberoDataConfig
 
-# Single source: train on libero_90 + libero_spatial (with 10% random per-task holdout) and validate on libero_10
 cfg = LiberoDataConfig(
     root="/media/$USER/SSD/libero",
     cache="/media/$USER/SSD/cache_smolvlm256m",
@@ -253,5 +381,3 @@ for v in val_datasets.values():
     v.close()
 '
 ```
-
-To train on a **weighted mixture** across suites or multiple dataset plugins, pass a `MixtureDataConfig` (`keeper/data/config.py`) to the exact same `build_datasets(mix_cfg, num_frames=...)` call. To test Stage-2 policy-style loading on the exact same `stride=1` cache without re-caching, set `filter_noops=True` and select any subset of `proprio_keys`.

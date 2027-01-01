@@ -58,6 +58,22 @@ def build_model(cfg: dict) -> Any:
     return _load("keeper.models", cfg["name"], "build")(cfg)
 
 
+def build_policy(cfg: Any) -> Any:
+    """Build the ``Policy`` named by ``cfg["name"]`` (or ``cfg.name``) via ``keeper.models.policies.<name>.build(cfg)``."""
+    name = cfg.get("name", "") if isinstance(cfg, Mapping) else getattr(cfg, "name", "")
+    if not isinstance(name, str) or not name:
+        raise KeyError("policy config must specify a non-empty string 'name'")
+    return _load("keeper.models.policies", name, "build")(cfg)
+
+
+def build_value(cfg: Any) -> Any:
+    """Build the ``ValueHead`` named by ``cfg["name"]`` (or ``cfg.name``) via ``keeper.models.values.<name>.build(cfg)``."""
+    name = cfg.get("name", "") if isinstance(cfg, Mapping) else getattr(cfg, "name", "")
+    if not isinstance(name, str) or not name:
+        raise KeyError("value config must specify a non-empty string 'name'")
+    return _load("keeper.models.values", name, "build")(cfg)
+
+
 def build_encoder(cfg: Any) -> Any:
     """Build the ``VLMEncoder`` named by ``cfg["name"]`` (or ``cfg.name``) via ``keeper.encoders.<name>.build(cfg)``."""
     name = cfg.get("name", "") if isinstance(cfg, Mapping) else getattr(cfg, "name", "")
@@ -77,6 +93,11 @@ def build_data_source(cfg: Any) -> Any:
 def get_data_source_hook(name: str, attr: str) -> Any:
     """Return an optional CLI/tooling hook ``attr`` from ``keeper.data.sources.<name>``."""
     return _load("keeper.data.sources", name, attr)
+
+
+def get_env_hook(name: str, attr: str) -> Any:
+    """Return a simulator factory/hook ``attr`` from ``keeper.envs.<name>``."""
+    return _load("keeper.envs", name, attr)
 
 
 def get_suite(name: str) -> Callable[..., dict]:

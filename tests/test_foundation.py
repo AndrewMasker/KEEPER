@@ -30,7 +30,15 @@ from keeper.perf import (
     resolve_perf,
 )
 from keeper.progress import Progress, fmt_rate, fmt_time, stage
-from keeper.registry import build_data_source, build_encoder, build_model, get_suite
+from keeper.registry import (
+    build_data_source,
+    build_encoder,
+    build_model,
+    build_policy,
+    build_value,
+    get_env_hook,
+    get_suite,
+)
 from keeper.runs import (
     load_checkpoint,
     load_model_state,
@@ -229,6 +237,12 @@ def test_registry_validates_names_rejects_library_packages_and_loads_components(
         build_encoder({"name": "config"})                          # base config module is not an encoder plugin
     with pytest.raises(KeyError, match="non-empty string 'name'"):
         build_encoder({})
+    with pytest.raises(KeyError, match="has no build\\(\\)"):
+        build_policy({"name": "base"})                             # policy protocol is not a policy plugin
+    with pytest.raises(KeyError, match="has no build\\(\\)"):
+        build_value({"name": "base"})                              # value protocol is not a value plugin
+    with pytest.raises(KeyError, match="no keeper.envs.nonexistent_xyz"):
+        get_env_hook("nonexistent_xyz", "make_env")
 
     # Dynamically inject a fake model, encoder, data source, and suite module to test the happy path cleanly.
     fake_model_mod = types.ModuleType("keeper.models._fake_test_model")
@@ -246,6 +260,8 @@ def test_registry_validates_names_rejects_library_packages_and_loads_components(
 
     assert build_model({"name": "_fake_test_model", "width": 32}) == ("built", 32)
     assert build_encoder({"name": "_fake_test_encoder", "model_id": "fake/vlm"}) == ("encoder", "fake/vlm")
+    assert build_policy({"name": "mlp_policy", "d_K": 8, "text_dim": 8}).cfg.name == "mlp_policy"
+    assert build_value({"name": "vlm_value", "d_K": 8, "text_dim": 8, "d_V": 8, "n_heads": 2}).cfg.name == "vlm_value"
     assert build_data_source({"name": "_fake_test_source", "root": "/tmp/x"}) == ("source", "/tmp/x")
     assert get_suite("_fake_test_suite")(None, None, None) == {"ok": True}
 

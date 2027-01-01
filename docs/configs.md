@@ -8,11 +8,18 @@ The central rule is **single source of truth**: every setting, its type, and its
 
 | Dataclass(es) | Module | Registered `ConfigStore` name | What it configures |
 | --- | --- | --- | --- |
-| `PerfSettings`, `TrainPerfSettings` | [`keeper/config/schema.py`](../keeper/config/schema.py) | `perf_schema`, `train_perf_schema` | Hardware precision, `torch.compile`, fused AdamW ([performance.md](performance.md)) |
+| `PerfSettings`, `TrainPerfSettings`, `TrainSettings`, `TrainSchema`, `EvalSchema`, `WMDiagnosticsSuiteConfig`, `ValueDiagnosticsSuiteConfig`, `RolloutEvalSuiteConfig` | [`keeper/config/schema.py`](../keeper/config/schema.py) | `perf_schema`, `train_perf_schema`, `train_schema`, `eval_schema`, `suite/wm_diagnostics_schema`, `suite/value_diagnostics_schema`, `suite/rollout_eval_schema` | Hardware perf ([performance.md](performance.md)), training loop controls, top-level train/eval schemas, and eval suites |
 | `BaseEncoderConfig` | [`keeper/encoders/config.py`](../keeper/encoders/config.py) | *(inherited by encoder plugins)* | Shared frozen VLM settings (`name`, `model_id`, 1-indexed `text_layers`, `load_vision`, `load_text`, `load_lm_head`) |
 | `SmolVLMConfig` | [`keeper/encoders/smolvlm/config.py`](../keeper/encoders/smolvlm/config.py) | `encoder/smolvlm_schema` | Default SmolVLM plugin settings (`name="smolvlm"`, HuggingFace `model_id`, 50%-depth `text_layers`) |
-| `BaseDataConfig`, `MixtureSourceEntry`, `MixtureDataConfig` | [`keeper/data/config.py`](../keeper/data/config.py) | `data/mixture_schema` | Shared dataset settings (`cameras`, `proprio_keys`, `frameskip`, `cache_stride`, `filter_noops`, seeded random `val_fraction`) and multi-source weighted mixtures + named validation splits |
+| `BaseDataConfig`, `MixtureSourceEntry`, `MixtureDataConfig` | [`keeper/data/config.py`](../keeper/data/config.py) | `data/mixture_schema` | Shared dataset settings (`cameras`, `proprio_keys`, `frameskip`, `cache_stride`, `filter_noops`, seeded random `val_fraction`) and multi-source weighted mixtures |
 | `LiberoDataConfig` | [`keeper/data/sources/libero/config.py`](../keeper/data/sources/libero/config.py) | `data/libero_schema` | LIBERO suites / `val_suites`, camera/proprio allowlists, and `flip_vertical` |
+| `RolloutDataConfig` | [`keeper/data/sources/rollouts/config.py`](../keeper/data/sources/rollouts/config.py) | `data/rollouts_schema` | Stage-3 online rollout buffer subsets (`online_success`, `online_failure`) |
+| `WorldModelConfig` (+ submodule & loss configs) | [`keeper/models/world_model/config.py`](../keeper/models/world_model/config.py) | `model/world_model_schema` | Stage-1 world model (`P`, `R`, `C`, `D_prop`, `D_vis`, `K_init`, `slot_emb`, Stage-1 loss weights) |
+| `BasePolicyConfig`, `MLPPolicyConfig` | [`keeper/models/policies/base.py`](../keeper/models/policies/base.py), [`keeper/models/policies/mlp_policy/config.py`](../keeper/models/policies/mlp_policy/config.py) | `policy/mlp_policy_schema` | Shared policy shape contract and the reference `mlp_policy` plugin |
+| `PolicyTrainConfig` | [`keeper/models/policy_train/config.py`](../keeper/models/policy_train/config.py) | `model/policy_train_schema` | Stage-2 BC / Stage-3b AWR policy training harness (`wm_run`, `value_run`, `awr_beta`, `filter_success_only`) |
+| `BaseValueConfig`, `VLMValueConfig` | [`keeper/models/values/base.py`](../keeper/models/values/base.py), [`keeper/models/values/vlm_value/config.py`](../keeper/models/values/vlm_value/config.py) | `value/vlm_value_schema` | Shared value shape contract and Perceiver-style 51-bin HL-Gauss Value Tower (+ ensemble) |
+| `ValueTrainConfig` | [`keeper/models/value_train/config.py`](../keeper/models/value_train/config.py) | `model/value_train_schema` | Stage-2 / Stage-3a value training harness (`wm_run`, `target_mode`, cross-task negatives, EMA target) |
+| `RolloutPlannerConfig` | [`keeper/planning/config.py`](../keeper/planning/config.py) | `planner/rollout_ranking_schema` | Horizon-agnostic `RolloutRankingPlanner` (`n_samples`, `horizon`, `noise_scale`, `beta_uncertainty`) |
 
 ---
 
@@ -20,23 +27,13 @@ The central rule is **single source of truth**: every setting, its type, and its
 
 None of the modules in the table above import `torch`, `transformers`, or `h5py`. That lets Hydra compose, validate, and print configs without waiting for PyTorch or GPU initialization, and lets lightweight utilities such as [`keeper/download.py`](../keeper/download.py) share constants (`LIBERO_SUITES`, `TARGET_SUITES`, `resolve_data_path`) with zero ML dependencies.
 
-This invariant is enforced automatically in [`tests/test_foundation.py`](../tests/test_foundation.py), [`tests/test_smolvlm.py`](../tests/test_smolvlm.py), and [`tests/test_libero_data.py`](../tests/test_libero_data.py) by importing the schema modules in a fresh Python subprocess and asserting `"torch" not in sys.modules`.
+This invariant is enforced automatically in [`tests/test_foundation.py`](../tests/test_foundation.py), [`tests/test_smolvlm.py`](../tests/test_smolvlm.py), [`tests/test_libero_data.py`](../tests/test_libero_data.py), and [`tests/test_world_model.py`](../tests/test_world_model.py) by importing the schema modules in a fresh Python subprocess and asserting `"torch" not in sys.modules`.
 
 ---
 
-## 2. Schema registration (`register_schemas()`)
+## 2. Schema registration (`register_schemas()`) & `configs/` YAMLs
 
-[`register_schemas()`](../keeper/config/schema.py) loads every schema dataclass into Hydra's global `ConfigStore`:
-
-```python
-from hydra.core.config_store import ConfigStore
-from keeper.config.schema import register_schemas
-
-register_schemas()
-cs = ConfigStore.instance()
-```
-
-When future YAML configs under `configs/` are added alongside `train.py` and `eval.py`, each YAML lists its registered schema first in `defaults:` (above `_self_`). Because Hydra starts from the dataclass, any misspelled key (e.g. `data.frameksip=4`) or wrong type (e.g. `text_layers="fifteen"`) fails immediately at startup instead of being silently ignored.
+[`register_schemas()`](../keeper/config/schema.py) loads every schema dataclass into Hydra's global `ConfigStore`, and every YAML under [`configs/`](../configs/README.md) lists its registered schema **first** in `defaults:` (above `_self_`). YAMLs only select sibling groups and cross-group interpolations (e.g. `frameskip: ${data.frameskip}`, `action_dim: ${data.action_dim}`), never copying dataclass defaults. Because Hydra starts from the dataclass, any misspelled key (e.g. `data.frameksip=4`) or wrong type (e.g. `text_layers="fifteen"`) fails immediately at startup instead of being silently ignored.
 
 ---
 

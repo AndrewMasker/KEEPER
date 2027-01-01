@@ -9,3 +9,4 @@ Every source plugin is a package under `keeper/data/sources/<name>/` whose `__in
 | Folder | What it holds |
 | --- | --- |
 | [libero/](libero/README.md) | LIBERO HDF5 `EpisodeSource` plugin, `LiberoDataConfig`, resumable HuggingFace downloader, and lazy-imported MuJoCo replay |
+| [rollouts/](rollouts/README.md) | Stage-3 online rollout HDF5 `EpisodeSource` plugin (`online_success`, `online_failure`), atomic episode writer, and buffer outcome auditor |

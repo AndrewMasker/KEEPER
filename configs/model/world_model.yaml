@@ -1,0 +1,11 @@
+# Stage-1 WorldModel config group.
+# Settings and defaults live in keeper/models/world_model/config.py (WorldModelConfig).
+
+defaults:
+  - world_model_schema
+  - _self_
+
+encoder_name: ${encoder.name}        # active frozen VLM plugin name
+encoder_model_id: ${encoder.model_id}  # checkpoint ID for raw-RGB encoding
+action_dim: ${data.action_dim}       # linked from active dataset group
+frameskip: ${data.frameskip}         # linked from active dataset group
