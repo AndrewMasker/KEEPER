@@ -1,15 +1,16 @@
-"""Dataset-agnostic offline SmolVLM-256M visual token caching and train-split stats builder.
+"""Dataset- and encoder-agnostic offline visual token caching and train-split stats builder.
 
-Operates strictly through the ``EpisodeSource`` protocol (never imports
-``keeper.data.sources.*`` directly): runs frozen
-``SmolVLM(load_vision=True, load_text=False)`` over any dataset plugin and
-writes:
+Operates strictly through the ``EpisodeSource`` and ``VLMEncoder`` protocols
+(never imports concrete plugins under ``keeper.data.sources.*`` or
+``keeper.encoders.<name>`` directly): loads the requested frozen vision
+encoder via ``keeper.registry.build_encoder`` and writes:
 
 1. Resumable per-task HDF5 token caches under
    ``<out>/<source>/<subset>/<task>_tokens.h5`` (via ``EpisodeMeta.cache_rel_path``)::
 
        attrs["source"]           dataset plugin name, e.g. "libero"
-       attrs["model_id"]         "HuggingFaceTB/SmolVLM-256M-Instruct"
+       attrs["encoder"]          encoder plugin name, e.g. "smolvlm"
+       attrs["model_id"]         checkpoint ID, e.g. "HuggingFaceTB/SmolVLM-256M-Instruct"
        attrs["cache_stride"]     1 (default; every env frame cached)
        attrs["source_rel_path"]  POSIX relative path under data root
        attrs["cameras"]          comma-separated logical camera names
@@ -24,14 +25,14 @@ so an external SSD cache moves cleanly across Linux, macOS, and Windows.
 
 Examples::
 
-    # Cache all LIBERO suites once without writing mixed stats.json:
+    # Cache all LIBERO suites once with the default SmolVLM encoder without writing mixed stats.json:
     uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites all --no-stats
 
     # Compute train-only stats.json for Stage-1 LIBERO-90 (reuses cached tokens, zero GPU encode):
     uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites libero_90 --stats-only
 
-    # Or cache + write train-only stats in one command:
-    uv run python -m keeper.data.cache --root /mnt/ssd/libero --out /mnt/ssd/cache --suites all --stats-suites libero_90
+    # Or cache + write train-only stats in one command (swap --encoder / --model-id for another VLM):
+    uv run python -m keeper.data.cache --encoder smolvlm --root /mnt/ssd/libero --out /mnt/ssd/cache --suites all --stats-suites libero_90
 """
 
 from __future__ import annotations
@@ -48,9 +49,11 @@ import torch
 from keeper.data.base import EpisodeMeta, EpisodeSource, cache_file_for_episode
 from keeper.data.config import ENV_CACHE_DIR, resolve_data_path
 from keeper.data.stats import DatasetStats, compute_action_proprio_stats, compute_vlm_token_stats
-from keeper.encoders.config import SMOLVLM_MODEL_ID, SmolVLMConfig
+from keeper.encoders.base import VLMEncoder
 from keeper.progress import Progress, log
-from keeper.registry import get_data_source_hook
+from keeper.registry import build_encoder, get_data_source_hook
+
+DEFAULT_ENCODER_NAME = "smolvlm"                                  # default VLM plugin under keeper/encoders/
 
 
 def _cache_is_valid(
@@ -60,6 +63,7 @@ def _cache_is_valid(
     cameras: Sequence[str],
     cache_stride: int,
     model_id: str,
+    encoder_name: str | None = None,
     extra_attrs: Mapping[str, Any],
 ) -> bool:
     """True if ``cache_path`` already holds a complete cache matching the requested settings."""
@@ -70,6 +74,10 @@ def _cache_is_valid(
             if int(cf.attrs.get("cache_stride", -1)) != cache_stride:
                 return False
             if str(cf.attrs.get("model_id", "")) != model_id:
+                return False
+            # Pre-plugin caches omitted attrs["encoder"]; validate when both sides specify it.
+            cached_enc = cf.attrs.get("encoder")
+            if encoder_name is not None and cached_enc is not None and str(cached_enc) != encoder_name:
                 return False
             for k, v in extra_attrs.items():
                 if k not in cf.attrs:
@@ -98,7 +106,7 @@ def _encode_group(
     episodes: Sequence[EpisodeMeta],
     cache_path: Path,
     *,
-    encoder: Any,
+    encoder: VLMEncoder,
     cameras: Sequence[str],
     cache_stride: int,
     batch_size: int,
@@ -111,6 +119,8 @@ def _encode_group(
     sample = episodes[0]
     with h5py.File(tmp, "w") as dst:
         dst.attrs["source"] = sample.source
+        if getattr(encoder, "name", ""):
+            dst.attrs["encoder"] = str(encoder.name)              # encoder plugin name, e.g. "smolvlm"
         dst.attrs["model_id"] = str(encoder.model_id)
         dst.attrs["cache_stride"] = int(cache_stride)
         dst.attrs["source_rel_path"] = sample.source_rel_path     # POSIX relative path for cross-OS SSD portability
@@ -127,9 +137,9 @@ def _encode_group(
                 chw = torch.from_numpy(np.ascontiguousarray(np.transpose(rgb[:, cam_idx], (0, 3, 1, 2))))
                 chunks: list[np.ndarray] = []
                 for start in range(0, chw.shape[0], batch_size):
-                    toks = encoder.encode_images(chw[start : start + batch_size])  # (b, n_patches, d_vlm) raw scale
+                    toks = encoder.encode_images(chw[start : start + batch_size])  # (b, n_patches, visual_dim) raw scale
                     chunks.append(toks.detach().cpu().to(dtype=torch.float16).numpy())
-                packed = np.concatenate(chunks, axis=0)                            # (T_c, n_patches, d_vlm) float16
+                packed = np.concatenate(chunks, axis=0)                            # (T_c, n_patches, visual_dim) float16
                 d_dst.create_dataset(f"{cam}_tokens", data=packed, dtype=np.float16)
 
     tmp.replace(cache_path)                                       # atomic commit on local disk or external SSD
@@ -143,12 +153,13 @@ def cache_tokens(
     cameras: Sequence[str] | None = None,
     cache_stride: int = 1,
     batch_size: int = 64,
-    model_id: str = SMOLVLM_MODEL_ID,
+    encoder_name: str = DEFAULT_ENCODER_NAME,
+    model_id: str | None = None,
     device: str | torch.device = "auto",
     overwrite: bool = False,
-    encoder: Any | None = None,
+    encoder: VLMEncoder | None = None,
 ) -> tuple[int, int]:
-    """Encode ``episodes`` from any ``EpisodeSource`` into resumable per-task HDF5 token caches.
+    """Encode ``episodes`` from any ``EpisodeSource`` using any ``VLMEncoder`` into resumable per-task HDF5 caches.
 
     Returns ``(encoded_files, skipped_files)``.
     """
@@ -169,13 +180,16 @@ def cache_tokens(
     for ep in episodes:
         groups.setdefault(cache_file_for_episode(cache_root, ep), []).append(ep)
 
-    if encoder is None:                                           # lazy SmolVLM load: vision_model + connector only (~93M)
-        from keeper.encoders.smolvlm import SmolVLM
-
+    if encoder is None:                                           # lazy vision-only plugin load via registry
         dev = torch.device("cuda" if (device == "auto" and torch.cuda.is_available()) else ("cpu" if device == "auto" else device))
-        log(f"[cache] loading frozen vision encoder {model_id} on {dev}")
-        encoder = SmolVLM(SmolVLMConfig(model_id=model_id, load_vision=True, load_text=False)).to(dev)
+        enc_cfg: dict[str, Any] = {"name": encoder_name, "load_vision": True, "load_text": False}
+        if model_id is not None:
+            enc_cfg["model_id"] = model_id                        # optional checkpoint override for the plugin
+        tag = f"{encoder_name} ({model_id})" if model_id else encoder_name
+        log(f"[cache] loading frozen vision encoder {tag} on {dev}")
+        encoder = build_encoder(enc_cfg).to(dev)
     active_model_id = str(encoder.model_id)
+    active_encoder_name = str(getattr(encoder, "name", "")) or None
 
     bar = Progress("[cache]", total=max(len(groups), 1), unit="task")
     encoded_count, skipped_count = 0, 0
@@ -187,6 +201,7 @@ def cache_tokens(
             cameras=active_cameras,
             cache_stride=cache_stride,
             model_id=active_model_id,
+            encoder_name=active_encoder_name,
             extra_attrs=extra_attrs,
         ):
             skipped_count += 1
@@ -219,22 +234,23 @@ def build_token_cache(
     cameras: Sequence[str] | None = None,
     cache_stride: int = 1,
     batch_size: int = 64,
-    model_id: str = SMOLVLM_MODEL_ID,
+    encoder_name: str = DEFAULT_ENCODER_NAME,
+    model_id: str | None = None,
     device: str | torch.device = "auto",
     overwrite: bool = False,
     stats_only: bool = False,
     write_stats: bool = True,
     stats_out: str | Path | None = None,
-    encoder: Any | None = None,
+    encoder: VLMEncoder | None = None,
 ) -> DatasetStats | None:
-    """Cache SmolVLM visual tokens (unless ``stats_only``) and optionally write train-scoped ``stats.json``.
+    """Cache visual tokens (unless ``stats_only``) and optionally write train-scoped ``stats.json``.
 
     Separating ``episodes`` (which trajectories get cached) from
     ``stats_episodes`` (which trajectories fit ``stats.json``) lets you cache
     all suites once while fitting normalization stats strictly on training
     splits. When ``stats_only=True``, if cached token files already exist for
     ``stats_episodes`` under ``out_dir``, their ``(vlm_mean, vlm_std)`` are
-    streamed automatically without running SmolVLM.
+    streamed automatically without loading the vision encoder.
     """
     cache_root = Path(out_dir)
     cache_root.mkdir(parents=True, exist_ok=True)
@@ -254,6 +270,7 @@ def build_token_cache(
             cameras=active_cameras,
             cache_stride=cache_stride,
             batch_size=batch_size,
+            encoder_name=encoder_name,
             model_id=model_id,
             device=device,
             overwrite=overwrite,
@@ -281,12 +298,20 @@ def build_token_cache(
     return stats
 
 
+def _default_cache_dir(encoder_name: str) -> str:
+    """Default local cache folder for ``encoder_name`` (keeps SmolVLM's existing ``smolvlm256m`` folder)."""
+    return "data/cache/smolvlm256m" if encoder_name == DEFAULT_ENCODER_NAME else f"data/cache/{encoder_name}"
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    """CLI entry point for ``python -m keeper.data.cache`` (dataset-agnostic via ``--dataset``)."""
-    parser = argparse.ArgumentParser(description="Build offline SmolVLM-256M visual token cache and portable stats.json.")
+    """CLI entry point for ``python -m keeper.data.cache`` (dataset- and encoder-agnostic)."""
+    parser = argparse.ArgumentParser(description="Build offline VLM visual token cache and portable stats.json.")
     parser.add_argument("--dataset", default="libero", help="Dataset source plugin under keeper/data/sources/ (default: libero).")
+    parser.add_argument("--encoder", default=DEFAULT_ENCODER_NAME,
+                        help=f"Encoder plugin under keeper/encoders/ (default: {DEFAULT_ENCODER_NAME}).")
     parser.add_argument("--root", default=None, help="Dataset root directory (defaults to $KEEPER_DATA_ROOT or source default).")
-    parser.add_argument("--out", default=None, help=f"Cache output directory (defaults to ${ENV_CACHE_DIR} or data/cache/smolvlm256m).")
+    parser.add_argument("--out", default=None,
+                        help=f"Cache output directory (defaults to ${ENV_CACHE_DIR} or data/cache/<encoder>).")
     parser.add_argument("--subsets", "--suites", dest="subsets", nargs="+", default=None,
                         help="Subset(s)/suite(s) to cache (e.g. libero_90, target, all).")
     parser.add_argument("--stats-subsets", "--stats-suites", dest="stats_subsets", nargs="+", default=None,
@@ -295,8 +320,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--no-stats", action="store_true", help="Cache visual tokens only without writing stats.json.")
     parser.add_argument("--stats-only", action="store_true", help="Compute stats.json only (reuses existing cached tokens if present).")
     parser.add_argument("--stride", type=int, default=1, help="Frame stride for cached tokens (default 1 = every frame).")
-    parser.add_argument("--batch-size", type=int, default=64, help="Images per SmolVLM vision batch.")
-    parser.add_argument("--model-id", default=SMOLVLM_MODEL_ID, help="HuggingFace SmolVLM model ID.")
+    parser.add_argument("--batch-size", type=int, default=64, help="Images per vision encoder batch.")
+    parser.add_argument("--model-id", default=None,
+                        help="Optional model ID override for the selected encoder plugin (defaults to the plugin's default).")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"), help="Target device.")
     parser.add_argument("--max-tasks", type=int, default=None, help="Cap tasks per subset (smoke tests).")
     parser.add_argument("--max-episodes", "--max-demos", dest="max_episodes", type=int, default=None,
@@ -329,13 +355,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             stats_episodes = stats_source.discover_episodes()
 
-        out_dir = resolve_data_path(args.out, ENV_CACHE_DIR, "data/cache/smolvlm256m")
+        out_dir = resolve_data_path(args.out, ENV_CACHE_DIR, _default_cache_dir(args.encoder))
         build_token_cache(
             source,
             out_dir=out_dir,
             stats_episodes=stats_episodes,
             cache_stride=args.stride,
             batch_size=args.batch_size,
+            encoder_name=args.encoder,
             model_id=args.model_id,
             device=args.device,
             overwrite=args.overwrite,

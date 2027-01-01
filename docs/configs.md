@@ -9,7 +9,8 @@ The central rule is **single source of truth**: every setting, its type, and its
 | Dataclass(es) | Module | Registered `ConfigStore` name | What it configures |
 | --- | --- | --- | --- |
 | `PerfSettings`, `TrainPerfSettings` | [`keeper/config/schema.py`](../keeper/config/schema.py) | `perf_schema`, `train_perf_schema` | Hardware precision, `torch.compile`, fused AdamW ([performance.md](performance.md)) |
-| `SmolVLMConfig` | [`keeper/encoders/config.py`](../keeper/encoders/config.py) | `smolvlm_schema` | HuggingFace model ID, 1-indexed multi-layer `text_layers`, submodule pruning, orthogonal `load_lm_head` |
+| `BaseEncoderConfig` | [`keeper/encoders/config.py`](../keeper/encoders/config.py) | *(inherited by encoder plugins)* | Shared frozen VLM settings (`name`, `model_id`, 1-indexed `text_layers`, `load_vision`, `load_text`, `load_lm_head`) |
+| `SmolVLMConfig` | [`keeper/encoders/smolvlm/config.py`](../keeper/encoders/smolvlm/config.py) | `encoder/smolvlm_schema` | Default SmolVLM plugin settings (`name="smolvlm"`, HuggingFace `model_id`, 50%-depth `text_layers`) |
 | `BaseDataConfig`, `MixtureSourceEntry`, `MixtureDataConfig` | [`keeper/data/config.py`](../keeper/data/config.py) | `data/mixture_schema` | Shared dataset settings (`cameras`, `proprio_keys`, `frameskip`, `cache_stride`, `filter_noops`, seeded random `val_fraction`) and multi-source weighted mixtures + named validation splits |
 | `LiberoDataConfig` | [`keeper/data/sources/libero/config.py`](../keeper/data/sources/libero/config.py) | `data/libero_schema` | LIBERO suites / `val_suites`, camera/proprio allowlists, and `flip_vertical` |
 
@@ -41,7 +42,7 @@ When future YAML configs under `configs/` are added alongside `train.py` and `ev
 
 ## 3. Strict `from_config` validation
 
-Components that accept either a dataclass or a plain mapping (such as [`SmolVLM.from_config`](../keeper/encoders/smolvlm.py), [`LiberoSource`](../keeper/data/sources/libero/source.py), and [`build_datasets`](../keeper/data/datasets.py)) merge the input onto `OmegaConf.structured(<ConfigCls>)` and convert back via `OmegaConf.to_object(...)`:
+Components that accept either a dataclass or a plain mapping (such as [`SmolVLM.from_config`](../keeper/encoders/smolvlm/model.py), [`LiberoSource`](../keeper/data/sources/libero/source.py), and [`build_datasets`](../keeper/data/datasets.py)) merge the input onto `OmegaConf.structured(<ConfigCls>)` and convert back via `OmegaConf.to_object(...)`:
 
 ```python
 resolved = OmegaConf.to_object(

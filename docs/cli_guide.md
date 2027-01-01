@@ -5,7 +5,7 @@ Practical command-line recipes for everything implemented in **KEEPER** today: e
 All commands run from the repository root through `uv run`. Every setting and its default lives once in its `torch`-free dataclass (see [configs.md](configs.md)):
 
 - Runtime `perf.*`: [`keeper/config/schema.py`](../keeper/config/schema.py) (`PerfSettings`, `TrainPerfSettings`)
-- Frozen SmolVLM encoder: [`keeper/encoders/config.py`](../keeper/encoders/config.py) (`SmolVLMConfig`)
+- Frozen VLM encoders: [`keeper/encoders/config.py`](../keeper/encoders/config.py) (`BaseEncoderConfig`) & [`keeper/encoders/smolvlm/config.py`](../keeper/encoders/smolvlm/config.py) (`SmolVLMConfig`)
 - Dataset-agnostic data & mixtures: [`keeper/data/config.py`](../keeper/data/config.py) (`BaseDataConfig`, `MixtureDataConfig`)
 - LIBERO data source plugin: [`keeper/data/sources/libero/config.py`](../keeper/data/sources/libero/config.py) (`LiberoDataConfig`)
 
@@ -125,7 +125,7 @@ uv run python -m keeper.data.inspect \
 
 ## 4. Smoke-testing and inspecting SmolVLM (`keeper.encoders.smolvlm`)
 
-[`keeper/encoders/smolvlm.py`](../keeper/encoders/smolvlm.py) downloads and caches `HuggingFaceTB/SmolVLM-256M-Instruct` under `~/.cache/huggingface/hub/` on first run.
+[`keeper/encoders/smolvlm/model.py`](../keeper/encoders/smolvlm/model.py) downloads and caches `HuggingFaceTB/SmolVLM-256M-Instruct` under `~/.cache/huggingface/hub/` on first run.
 
 ```bash
 # Single image + prompt (prints visual token stats, G_llm / H_vlm shapes, and full-depth reply):
@@ -178,9 +178,9 @@ for i, layer in enumerate(vlm.text_layers):
 
 ---
 
-## 5. Building the offline SmolVLM token cache and train-only `stats.json` (`keeper.data.cache`)
+## 5. Building the offline VLM token cache and train-only `stats.json` (`keeper.data.cache`)
 
-[`keeper/data/cache.py`](../keeper/data/cache.py) is a dataset-agnostic, resumable CLI that runs only the frozen vision tower + connector (`SmolVLM(load_vision=True, load_text=False)`), writes one atomic `float16` HDF5 per task under `<out>/<source>/<subset>/<task>_tokens.h5`, and writes portable train-scoped `stats.json`.
+[`keeper/data/cache.py`](../keeper/data/cache.py) is a dataset- and encoder-agnostic, resumable CLI that loads the requested vision-only encoder plugin via `keeper.registry.build_encoder` (`--encoder smolvlm` by default, with optional `--model-id` override), writes one atomic `float16` HDF5 per task under `<out>/<source>/<subset>/<task>_tokens.h5`, and writes portable train-scoped `stats.json`.
 
 Token caching and `stats.json` fitting are cleanly decoupled so you can cache all suites once and fit `stats.json` strictly on whichever training suites/mixture you use (preventing validation leakage):
 

@@ -35,12 +35,13 @@ keeper/
   download.py         resumable HTTP downloader & dataset-dispatched CLI (python -m keeper.download)
   perf.py             device-resolved precision, torch.compile, and fused AdamW controls
   progress.py         console status lines and timed stages without extra GPU syncs
-  registry.py         dynamic model/data-source/suite loader (config name == module name)
+  registry.py         dynamic model/encoder/data-source/suite loader (config name == module name)
   runs.py             run folders: config.yaml, metrics.jsonl, atomic weights_only=True checkpoints
   config/             torch-free Hydra dataclass schemas and register_schemas()
-  data/               dataset-agnostic window/mixture datasets, DatasetStats, SmolVLM cache, inspect
+  data/               dataset- and encoder-agnostic window/mixture datasets, DatasetStats, cache, inspect
     sources/libero/   LIBERO HDF5 EpisodeSource plugin, downloader, and lazy MuJoCo replay
-  encoders/           frozen SmolVLM-256M wrapper (vision tokens, truncated LLM states, VQA probe)
+  encoders/           encoder-agnostic VLMEncoder protocol, BaseEncoderConfig, and VLM plugins
+    smolvlm/          default frozen SmolVLM-256M plugin (vision tokens, truncated LLM states, VQA probe)
   models/
     blocks/           shared pre-norm Transformer, idempotent K norms, and token embeddings
 docs/                 architecture, training/evaluation design docs, and style guide
